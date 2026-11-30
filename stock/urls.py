@@ -7,6 +7,7 @@ urlpatterns = [
     path("tyres/create/", views.add_tyre, name="api_add_tyre"),
     path("tyres/update-sku/", views.update_tyre_sku, name="stock_update_tyre_sku"),
     path("production/", views.add_production, name="api_add_production"),
+    path("production/bulk-sheet/", views.bulk_production_sheet, name="api_bulk_production_sheet"),
     path("production/recent/", views.recent_production, name="api_recent_production"),
     path("import-excel/", views.import_production_excel, name="api_import_excel"),
     path("dispatch/", views.add_dispatch, name="api_add_dispatch"),

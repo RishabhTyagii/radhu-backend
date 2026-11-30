@@ -61,7 +61,20 @@ def dashboard(request):
 
     if not is_filtered_range:
         if not month_param:
-            month_param = f"{today.year}-{today.month:02d}"
+            current_month_str = f"{today.year}-{today.month:02d}"
+            has_current_sales = DailyEntry.objects.filter(
+                entry_type="dispatch",
+                date__year=today.year,
+                date__month=today.month
+            ).exists()
+            if has_current_sales:
+                month_param = current_month_str
+            else:
+                latest_disp = DailyEntry.objects.filter(entry_type="dispatch").order_by("-date").first()
+                if latest_disp:
+                    month_param = f"{latest_disp.date.year}-{latest_disp.date.month:02d}"
+                else:
+                    month_param = current_month_str
 
         if month_param != "all":
             try:
@@ -236,12 +249,17 @@ def dashboard(request):
         tot_closing_third += closing_third
         tot_total_closing += total_closing
 
-    # Available months list
+    # Available months list (clean reverse-chronological order)
     entry_dates = DailyEntry.objects.dates("date", "month", order="DESC")
-    month_set = set()
-    available_months = [{"value": "all", "label": "All Time / Overall"}]
+    months_dict = {}
+    for ed in entry_dates:
+        val = f"{ed.year}-{ed.month:02d}"
+        months_dict[val] = ed.strftime("%B %Y")
 
     standard_months = [
+        ("2026-11", "November 2026"),
+        ("2026-10", "October 2026"),
+        ("2026-09", "September 2026"),
         ("2026-08", "August 2026"),
         ("2026-07", "July 2026"),
         ("2026-06", "June 2026"),
@@ -249,15 +267,12 @@ def dashboard(request):
         ("2026-04", "April 2026"),
     ]
     for val, lbl in standard_months:
-        available_months.append({"value": val, "label": lbl})
-        month_set.add(val)
+        if val not in months_dict:
+            months_dict[val] = lbl
 
-    for ed in entry_dates:
-        val = f"{ed.year}-{ed.month:02d}"
-        if val not in month_set:
-            lbl = ed.strftime("%B %Y")
-            available_months.append({"value": val, "label": lbl})
-            month_set.add(val)
+    available_months = [{"value": "all", "label": "All Time / Overall"}]
+    for val in sorted(months_dict.keys(), reverse=True):
+        available_months.append({"value": val, "label": months_dict[val]})
 
     today_prod_all = DailyEntry.objects.filter(
         entry_type="production", date=today
@@ -331,16 +346,20 @@ def add_production(request):
     except TyreItem.DoesNotExist:
         return Response({"error": "Tyre not found"}, status=status.HTTP_404_NOT_FOUND)
 
-    all_curing = int(data.get("all_curing", 0))
-    production_tyre = int(data.get("production_tyre", 0))
-    repair = int(data.get("repair", 0))
-    second_grade = int(data.get("second_grade", 0))
-    third_grade = int(data.get("third_grade", 0))
-    lose_tyre = int(data.get("lose_tyre", 0))
-    
-    packing = (all_curing + repair + production_tyre) - (second_grade + third_grade + lose_tyre)
+    all_curing = int(data.get("all_curing") or 0)
+    production_tyre = int(data.get("production_tyre") or 0)  # A (1st Grade)
+    repair = int(data.get("repair") or 0)
+    second_grade = int(data.get("second_grade") or 0)        # B (2nd Grade)
+    third_grade = int(data.get("third_grade") or 0)          # C (3rd Grade)
+    lose_tyre = int(data.get("lose_tyre") or 0)              # Loose
+
+    if "total_packing" in data or "quantity" in data:
+        packing = int(data.get("total_packing", data.get("quantity", 0)) or 0)
+    else:
+        packing = (all_curing + repair + production_tyre) - (second_grade + third_grade + lose_tyre)
+
     if packing < 0:
-        return Response({"error": "Packing quantity cannot be negative"}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({"error": "Total Packing quantity cannot be negative"}, status=status.HTTP_400_BAD_REQUEST)
 
     with transaction.atomic():
         item.stock += packing
@@ -366,6 +385,73 @@ def add_production(request):
         )
 
     return Response({"message": "Production added successfully", "packing": packing})
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def bulk_production_sheet(request):
+    date_val = request.data.get("date")
+    entries = request.data.get("entries", [])
+    if not date_val or not entries:
+        return Response({"error": "Date and entries are required"}, status=status.HTTP_400_BAD_REQUEST)
+
+    total_curing = 0
+    total_packing = 0
+    created_count = 0
+
+    with transaction.atomic():
+        for row in entries:
+            tyre_id = row.get("tyre_item")
+            try:
+                item = TyreItem.objects.get(id=tyre_id)
+            except TyreItem.DoesNotExist:
+                return Response({"error": f"Tyre ID {tyre_id} not found"}, status=status.HTTP_404_NOT_FOUND)
+
+            all_curing = int(row.get("all_curing") or 0)
+            production_tyre = int(row.get("production_tyre") or 0)
+            repair = int(row.get("repair") or 0)
+            second_grade = int(row.get("second_grade") or 0)
+            third_grade = int(row.get("third_grade") or 0)
+            lose_tyre = int(row.get("lose_tyre") or 0)
+
+            if "total_packing" in row or "quantity" in row:
+                packing = int(row.get("total_packing", row.get("quantity", 0)) or 0)
+            else:
+                packing = (all_curing + repair + production_tyre) - (second_grade + third_grade + lose_tyre)
+
+            if packing < 0:
+                return Response({"error": f"Total Packing cannot be negative for {item}"}, status=status.HTTP_400_BAD_REQUEST)
+
+            item.stock += packing
+            item.second_stock += second_grade
+            item.third_stock += third_grade
+            item.save(update_fields=["stock", "second_stock", "third_stock"])
+
+            DailyEntry.objects.create(
+                tyre_item=item,
+                entry_type="production",
+                bucket="stock",
+                quantity=packing,
+                date=row.get("date") or date_val,
+                all_curing=all_curing,
+                production_tyre=production_tyre,
+                repair=repair,
+                second_grade=second_grade,
+                third_grade=third_grade,
+                lose_tyre=lose_tyre,
+                actual_weight=row.get("actual_weight") or None,
+                remark=row.get("remark", ""),
+                user=request.user,
+            )
+            total_curing += all_curing
+            total_packing += packing
+            created_count += 1
+
+    return Response({
+        "message": f"Saved {created_count} production entries",
+        "total_curing": total_curing,
+        "total_packing": total_packing,
+    })
 
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
@@ -857,8 +943,8 @@ def export_production_sheet(request):
     ws1 = wb.create_sheet("Daily Matrix (1-31)")
     ws1.views.sheetView[0].showGridLines = True
 
-    sub_cols = ["Curing", "Prod", "Rep", "2nd", "3rd", "Lose", "RFM", "Pack"]
-    num_sub = len(sub_cols)  # 8
+    sub_cols = ["Curing", "A", "B", "C", "Pack", "Loose"]
+    num_sub = len(sub_cols)  # 6
     tot_start_col = 6 + num_days * num_sub
     last_col = tot_start_col + num_sub
 
@@ -917,7 +1003,7 @@ def export_production_sheet(request):
             c = ws1.cell(6, col, sub_label)
             c.font = f_day; c.fill = fill_day; c.alignment = al_center; c.border = thin_border
 
-    for idx, h_tot in enumerate(["CURING", "PROD", "REPAIR", "2ND", "3RD", "LOSE", "RFM", "PACK", "TOTAL KGS"]):
+    for idx, h_tot in enumerate(["CURING", "A (1ST)", "B (2ND)", "C (3RD)", "PACKING", "LOOSE", "TOTAL KGS"]):
         col = tot_start_col + idx
         c = ws1.cell(6, col, h_tot)
         c.font = f_hdr; c.fill = fill_hdr; c.alignment = al_center; c.border = thin_border
@@ -943,17 +1029,14 @@ def export_production_sheet(request):
         for d in range(1, num_days + 1):
             sc = 6 + (d - 1) * num_sub
             pvals = prod_day_map.get((item.id, d), {})
-            rfm_v = rfm_map.get((d, item.id), 0)
 
             day_vals = [
                 pvals.get("all_curing", 0),
                 pvals.get("production", 0),
-                pvals.get("repair", 0),
                 pvals.get("second", 0),
                 pvals.get("third", 0),
-                pvals.get("lose", 0),
-                rfm_v,
                 pvals.get("packing", 0),
+                pvals.get("lose", 0),
             ]
 
             for s_idx, val in enumerate(day_vals):
@@ -963,7 +1046,7 @@ def export_production_sheet(request):
                 cell_v.border = thin_border
                 cell_v.fill = rf
                 if val > 0:
-                    cell_v.font = Font(name="Segoe UI", size=9.5, bold=(s_idx in [0, 7]))
+                    cell_v.font = Font(name="Segoe UI", size=9.5, bold=(s_idx in [0, 4]))
 
         for s_idx in range(num_sub):
             first_c = get_column_letter(6 + s_idx)
@@ -972,7 +1055,7 @@ def export_production_sheet(request):
             c = ws1.cell(r_idx, col_tot, f'=IF(SUM({"+".join(c_cells)})=0,"",SUM({"+".join(c_cells)}))')
             c.font = f_bold; c.alignment = al_right; c.border = thin_border; c.fill = fill_zebra
 
-        pack_col_let = get_column_letter(tot_start_col + 7)
+        pack_col_let = get_column_letter(tot_start_col + 4)
         w_val = float(item.weight or 0)
         c_tot_kg = ws1.cell(r_idx, last_col, f'=IF(OR({pack_col_let}{r_idx}="",{pack_col_let}{r_idx}=0),"",ROUND({pack_col_let}{r_idx}*{w_val},2))')
         c_tot_kg.font = f_bold; c_tot_kg.alignment = al_right; c_tot_kg.border = thin_border; c_tot_kg.fill = fill_zebra
@@ -1016,17 +1099,17 @@ def export_production_sheet(request):
     ws2 = wb.create_sheet("Monthly Summary")
     ws2.views.sheetView[0].showGridLines = True
 
-    ws2.merge_cells("A1:O1")
+    ws2.merge_cells("A1:M1")
     c1 = ws2.cell(1, 1, "RADHU INDUSTRIES")
     c1.font = f_corp; c1.fill = fill_corp; c1.alignment = al_center
     ws2.row_dimensions[1].height = 28
 
-    ws2.merge_cells("A2:O2")
+    ws2.merge_cells("A2:M2")
     c2 = ws2.cell(2, 1, "17/5 Mile Stone, Delhi-Meerut Road, Murad Nagar, U.P. - 201206")
     c2.font = f_addr; c2.fill = fill_corp; c2.alignment = al_center
     ws2.row_dimensions[2].height = 18
 
-    ws2.merge_cells("A3:O3")
+    ws2.merge_cells("A3:M3")
     c3 = ws2.cell(3, 1, f"AUTOMOTIVE TYRE — MONTHLY PRODUCTION SUMMARY  |  {label}")
     c3.font = f_title; c3.fill = fill_hdr; c3.alignment = al_center
     ws2.row_dimensions[3].height = 24
@@ -1034,8 +1117,8 @@ def export_production_sheet(request):
     ws2.row_dimensions[4].height = 6
 
     sum_hdrs = [
-        "#", "CODE", "TYRE ITEM", "PATTERN", "TYPE", "ALL CURING", "PRODUCTION", "REPAIR",
-        "2ND GRADE", "3RD GRADE", "LOSE TYRE", "RFM ADJ", "PACKING", "WEIGHT (KG)", "TOTAL KGS"
+        "#", "CODE", "TYRE ITEM", "PATTERN", "TYPE", "TOTAL CURING", "A (1ST)",
+        "B (2ND)", "C (3RD)", "TOTAL PACKING", "LOOSE", "WEIGHT (KG)", "TOTAL KGS"
     ]
     ws2.row_dimensions[5].height = 24
     for ci, h in enumerate(sum_hdrs, 1):
@@ -1079,21 +1162,19 @@ def export_production_sheet(request):
             item.type or "",
             agg["all_curing"] if agg["all_curing"] > 0 else None,
             agg["production"] if agg["production"] > 0 else None,
-            agg["repair"] if agg["repair"] > 0 else None,
             agg["second"] if agg["second"] > 0 else None,
             agg["third"] if agg["third"] > 0 else None,
-            agg["lose"] if agg["lose"] > 0 else None,
-            agg["rfm"] if agg["rfm"] > 0 else None,
             agg["packing"] if agg["packing"] > 0 else None,
+            agg["lose"] if agg["lose"] > 0 else None,
             w_val,
-            f'=IF(OR(M{r2_idx}="",M{r2_idx}=0),"",ROUND(M{r2_idx}*N{r2_idx},2))'
+            f'=IF(OR(J{r2_idx}="",J{r2_idx}=0),"",ROUND(J{r2_idx}*L{r2_idx},2))'
         ]
 
         for ci, v in enumerate(vals2, 1):
             c = ws2.cell(r2_idx, ci, v)
             c.border = thin_border
             c.fill = fill_code if ci == 2 else rf
-            c.font = f_code if ci == 2 else (f_bold if ci in [3, 6, 13, 15] else f_data)
+            c.font = f_code if ci == 2 else (f_bold if ci in [3, 6, 10, 13] else f_data)
             c.alignment = al_center if ci in [1, 2, 5] else (al_left if ci in [3, 4] else al_right)
 
         r2_idx += 1
@@ -1102,21 +1183,21 @@ def export_production_sheet(request):
     t2_lbl = ws2.cell(r2_idx, 1, "TOTALS")
     t2_lbl.font = f_foot; t2_lbl.alignment = al_center; t2_lbl.fill = fill_foot
 
-    for col in range(1, 16):
+    for col in range(1, 14):
         c = ws2.cell(r2_idx, col)
         c.border = foot_border
         c.fill = fill_foot
 
-    for col in range(6, 14):
+    for col in range(6, 12):
         col_let = get_column_letter(col)
         c = ws2.cell(r2_idx, col, f"=SUM({col_let}6:{col_let}{r2_idx - 1})")
         c.font = f_foot; c.alignment = al_right
 
-    ws2.cell(r2_idx, 14, "")
-    ws2.cell(r2_idx, 15, f"=SUM(O6:O{r2_idx - 1})").font = f_foot
-    ws2.cell(r2_idx, 15).alignment = al_right
+    ws2.cell(r2_idx, 12, "")
+    ws2.cell(r2_idx, 13, f"=SUM(M6:M{r2_idx - 1})").font = f_foot
+    ws2.cell(r2_idx, 13).alignment = al_right
 
-    col_w2 = [5, 10, 16, 16, 9, 12, 12, 10, 11, 11, 11, 11, 11, 12, 14]
+    col_w2 = [5, 10, 16, 16, 9, 13, 11, 11, 11, 14, 11, 12, 14]
     for ci, w in enumerate(col_w2, 1):
         ws2.column_dimensions[get_column_letter(ci)].width = w
 
@@ -1126,17 +1207,17 @@ def export_production_sheet(request):
     ws3 = wb.create_sheet("Date-Wise Production")
     ws3.views.sheetView[0].showGridLines = True
 
-    ws3.merge_cells("A1:O1")
+    ws3.merge_cells("A1:M1")
     c1 = ws3.cell(1, 1, "RADHU INDUSTRIES")
     c1.font = f_corp; c1.fill = fill_corp; c1.alignment = al_center
     ws3.row_dimensions[1].height = 28
 
-    ws3.merge_cells("A2:O2")
+    ws3.merge_cells("A2:M2")
     c2 = ws3.cell(2, 1, "17/5 Mile Stone, Delhi-Meerut Road, Murad Nagar, U.P. - 201206")
     c2.font = f_addr; c2.fill = fill_corp; c2.alignment = al_center
     ws3.row_dimensions[2].height = 18
 
-    ws3.merge_cells("A3:O3")
+    ws3.merge_cells("A3:M3")
     c3 = ws3.cell(3, 1, f"AUTOMOTIVE TYRE — DAILY PRODUCTION LOG  |  {label}")
     c3.font = f_title; c3.fill = fill_hdr; c3.alignment = al_center
     ws3.row_dimensions[3].height = 24
@@ -1144,8 +1225,8 @@ def export_production_sheet(request):
     ws3.row_dimensions[4].height = 6
 
     led_hdrs = [
-        "Date", "CODE", "Tyre Item", "Pattern", "Type", "All Curing", "Production", "Repair",
-        "2nd Grade", "3rd Grade", "Lose Tyre", "RFM Adj", "Packing", "Weight (Kg)", "Total Kgs"
+        "Date", "CODE", "Tyre Item", "Pattern", "Type", "Total Curing", "A (1st)",
+        "B (2nd)", "C (3rd)", "Total Packing", "Loose", "Weight (Kg)", "Total Kgs"
     ]
     ws3.row_dimensions[5].height = 24
     for ci, h in enumerate(led_hdrs, 1):
@@ -1175,21 +1256,19 @@ def export_production_sheet(request):
             item.type if item else "",
             e.all_curing,
             e.production_tyre,
-            e.repair,
             e.second_grade,
             e.third_grade,
-            e.lose_tyre,
-            rfm_val,
             e.quantity,
+            e.lose_tyre,
             w_val,
-            f'=IF(OR(M{r3_idx}="",M{r3_idx}=0),"",ROUND(M{r3_idx}*N{r3_idx},2))'
+            f'=IF(OR(J{r3_idx}="",J{r3_idx}=0),"",ROUND(J{r3_idx}*L{r3_idx},2))'
         ]
 
         for ci, v in enumerate(vals3, 1):
             c = ws3.cell(r3_idx, ci, v)
             c.border = thin_border
             c.fill = fill_code if ci == 2 else rf
-            c.font = f_code if ci == 2 else (f_bold if ci in [3, 6, 13, 15] else f_data)
+            c.font = f_code if ci == 2 else (f_bold if ci in [3, 6, 10, 13] else f_data)
             c.alignment = al_center if ci in [1, 2, 5] else (al_left if ci in [3, 4] else al_right)
 
         r3_idx += 1
@@ -1198,17 +1277,17 @@ def export_production_sheet(request):
         ws3.merge_cells(f"A{r3_idx}:E{r3_idx}")
         t3_lbl = ws3.cell(r3_idx, 1, "TOTAL")
         t3_lbl.font = f_foot; t3_lbl.alignment = al_center; t3_lbl.fill = fill_foot
-        for col in range(1, 16):
+        for col in range(1, 14):
             ws3.cell(r3_idx, col).border = foot_border
             ws3.cell(r3_idx, col).fill = fill_foot
-        for col in range(6, 14):
+        for col in range(6, 12):
             col_let = get_column_letter(col)
             c = ws3.cell(r3_idx, col, f"=SUM({col_let}6:{col_let}{r3_idx - 1})")
             c.font = f_foot; c.alignment = al_right
-        ws3.cell(r3_idx, 15, f"=SUM(O6:O{r3_idx - 1})").font = f_foot
-        ws3.cell(r3_idx, 15).alignment = al_right
+        ws3.cell(r3_idx, 13, f"=SUM(M6:M{r3_idx - 1})").font = f_foot
+        ws3.cell(r3_idx, 13).alignment = al_right
 
-    col_w3 = [12, 10, 16, 16, 9, 12, 12, 10, 11, 11, 11, 11, 11, 12, 14]
+    col_w3 = [12, 10, 16, 16, 9, 13, 11, 11, 11, 14, 11, 12, 14]
     for ci, w in enumerate(col_w3, 1):
         ws3.column_dimensions[get_column_letter(ci)].width = w
 
