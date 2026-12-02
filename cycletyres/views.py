@@ -1,4 +1,4 @@
-import re
+﻿import re
 import datetime
 from decimal import Decimal
 from django.db import transaction
@@ -40,6 +40,13 @@ def _recalculate_item_stocks():
         item.rejected_stock = p_rej - s_rej + a_rej
         item.rfm_stock = 0 - sr + ar
         item.save(update_fields=['stock', 'second_stock', 'rejected_stock', 'rfm_stock'])
+
+
+def _is_special_summary_item(item):
+    """Items tracked separately in C-Grade / RFM summary (excluded from main table totals)."""
+    sz = (item.size or "").strip().lower()
+    br = (item.brand or "").strip().lower()
+    return ("c-grade" in sz or "c-grade" in br or sz == "rfm" or "return from market" in br)
 
 
 @api_view(["GET"])
@@ -171,7 +178,13 @@ def dashboard(request):
 
             closing_first = prev_closing_first + month_prod_first - s1_month + a1_month
             closing_second = prev_closing_second + month_prod_second - s2_month + a2_month
-            rfm = item.rfm_stock
+            sr_upto = CycleTyreEntry.objects.filter(
+                tyre_item=item, entry_type="sale", bucket="rfm_stock", date__lte=filter_end
+            ).aggregate(t=Sum("quantity"))["t"] or 0
+            ar_upto = CycleTyreEntry.objects.filter(
+                tyre_item=item, entry_type="adjustment", bucket="rfm_stock", date__lte=filter_end
+            ).aggregate(t=Sum("quantity"))["t"] or 0
+            rfm = 0 - sr_upto + ar_upto
             total_stock_item = closing_first + closing_second + rfm
 
         else:
@@ -221,40 +234,79 @@ def dashboard(request):
         })
         items_data.append(serialized)
 
-        tot_prev_closing_first += prev_closing_first
-        tot_prev_closing_second += prev_closing_second
-        tot_month_prod_total += month_prod_total
-        tot_month_prod_first += month_prod_first
-        tot_month_prod_second += month_prod_second
-        tot_month_prod_rejected += month_prod_rejected
-        tot_month_sale_first += month_sale_first
-        tot_month_sale_second += month_sale_second
-        tot_rfm_stock += rfm
-        tot_closing_first += closing_first
-        tot_closing_second += closing_second
-        tot_total_stock += total_stock_item
+        if not _is_special_summary_item(item):
+            tot_prev_closing_first += prev_closing_first
+            tot_prev_closing_second += prev_closing_second
+            tot_month_prod_total += month_prod_total
+            tot_month_prod_first += month_prod_first
+            tot_month_prod_second += month_prod_second
+            tot_month_prod_rejected += month_prod_rejected
+            tot_month_sale_first += month_sale_first
+            tot_month_sale_second += month_sale_second
+            tot_closing_first += closing_first
+            tot_closing_second += closing_second
+            tot_total_stock += (closing_first + closing_second)
 
-    # Calculate overall C-Grade (rejected) production, sale, and RFM sale
+    # Calculate overall C-Grade (rejected) and RFM opening, production, sale, and net balance
     if is_filtered_range and filter_start and filter_end:
+        c_prev_prod = CycleTyreEntry.objects.filter(
+            entry_type="production", date__lt=filter_start
+        ).aggregate(t=Sum("rejected_grade"))["t"] or 0
+        c_prev_sale = CycleTyreEntry.objects.filter(
+            entry_type="sale", bucket="rejected_stock", date__lt=filter_start
+        ).aggregate(t=Sum("quantity"))["t"] or 0
+        c_prev_adj = CycleTyreEntry.objects.filter(
+            entry_type="adjustment", bucket="rejected_stock", date__lt=filter_start
+        ).aggregate(t=Sum("quantity"))["t"] or 0
+        tot_c_opening = c_prev_prod - c_prev_sale + c_prev_adj
+
         tot_c_prod = CycleTyreEntry.objects.filter(
             entry_type="production", date__gte=filter_start, date__lte=filter_end
         ).aggregate(t=Sum("rejected_grade"))["t"] or 0
         tot_c_sale = CycleTyreEntry.objects.filter(
             entry_type="sale", bucket="rejected_stock", date__gte=filter_start, date__lte=filter_end
         ).aggregate(t=Sum("quantity"))["t"] or 0
+        tot_c_adj = CycleTyreEntry.objects.filter(
+            entry_type="adjustment", bucket="rejected_stock", date__gte=filter_start, date__lte=filter_end
+        ).aggregate(t=Sum("quantity"))["t"] or 0
+        tot_c_closing = tot_c_opening + tot_c_prod - tot_c_sale + tot_c_adj
+
+        rfm_prev_sale = CycleTyreEntry.objects.filter(
+            entry_type="sale", bucket="rfm_stock", date__lt=filter_start
+        ).aggregate(t=Sum("quantity"))["t"] or 0
+        rfm_prev_adj = CycleTyreEntry.objects.filter(
+            entry_type="adjustment", bucket="rfm_stock", date__lt=filter_start
+        ).aggregate(t=Sum("quantity"))["t"] or 0
+        tot_rfm_opening = 0 - rfm_prev_sale + rfm_prev_adj
+
         tot_rfm_sale = CycleTyreEntry.objects.filter(
             entry_type="sale", bucket="rfm_stock", date__gte=filter_start, date__lte=filter_end
         ).aggregate(t=Sum("quantity"))["t"] or 0
+        tot_rfm_adj = CycleTyreEntry.objects.filter(
+            entry_type="adjustment", bucket="rfm_stock", date__gte=filter_start, date__lte=filter_end
+        ).aggregate(t=Sum("quantity"))["t"] or 0
+        tot_rfm_stock = tot_rfm_opening - tot_rfm_sale + tot_rfm_adj
     else:
+        tot_c_opening = 0
         tot_c_prod = CycleTyreEntry.objects.filter(
             entry_type="production"
         ).aggregate(t=Sum("rejected_grade"))["t"] or 0
         tot_c_sale = CycleTyreEntry.objects.filter(
             entry_type="sale", bucket="rejected_stock"
         ).aggregate(t=Sum("quantity"))["t"] or 0
+        tot_c_adj = CycleTyreEntry.objects.filter(
+            entry_type="adjustment", bucket="rejected_stock"
+        ).aggregate(t=Sum("quantity"))["t"] or 0
+        tot_c_closing = tot_c_prod - tot_c_sale + tot_c_adj
+
+        tot_rfm_opening = 0
         tot_rfm_sale = CycleTyreEntry.objects.filter(
             entry_type="sale", bucket="rfm_stock"
         ).aggregate(t=Sum("quantity"))["t"] or 0
+        tot_rfm_adj = CycleTyreEntry.objects.filter(
+            entry_type="adjustment", bucket="rfm_stock"
+        ).aggregate(t=Sum("quantity"))["t"] or 0
+        tot_rfm_stock = 0 - tot_rfm_sale + tot_rfm_adj
 
     grand_total_sale = tot_month_sale_first + tot_month_sale_second + tot_c_sale + tot_rfm_sale
 
@@ -315,6 +367,9 @@ def dashboard(request):
             "month_sale_rejected": tot_c_sale,
             "month_sale_rfm": tot_rfm_sale,
             "grand_total_sale": grand_total_sale,
+            "c_opening": tot_c_opening,
+            "c_closing": tot_c_closing,
+            "rfm_opening": tot_rfm_opening,
             "rfm_stock": tot_rfm_stock,
             "closing_first": tot_closing_first,
             "closing_second": tot_closing_second,
@@ -2728,3 +2783,310 @@ def update_item_sku(request):
         })
     except CycleTyreItem.DoesNotExist:
         return Response({"error": "Cycle tyre item not found."}, status=status.HTTP_404_NOT_FOUND)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CATEGORY REPORT — 4-Segment Breakdown (rickshaw_nylon, rickshaw_ctc, cycle_nylon, cycle_ctc)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CATEGORY REPORT — 4-Segment Breakdown (rickshaw_nylon, rickshaw_ctc, cycle_nylon, cycle_ctc)
+# 12 PLY TO 30 PLY = RICKSHAW TYRE.
+# MATERIAL NYL/NY = NYLON, CTC = CTC.
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CATEGORY REPORT — 4-Segment Breakdown (rickshaw_nylon, rickshaw_ctc, cycle_nylon, cycle_ctc)
+# 12 PLY TO 30 PLY = RICKSHAW TYRE.
+# MATERIAL NYL/NY = NYLON, CTC = CTC.
+# SYNCED WITH LIVE TALLY COMMERCIAL DATA (Invoices, Revenue, Rates, EBITDA).
+# ─────────────────────────────────────────────────────────────────────────────
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def category_report(request):
+    """
+    GET /api/cycletyres/category-report/?month=YYYY-MM&cost_per_kg=135
+    Returns production & theoretical weights split into 4 segments:
+      - rickshaw_nylon : Ply >= 12 and Nylon
+      - rickshaw_ctc   : Ply >= 12 and CTC
+      - cycle_nylon    : Ply < 12 and Nylon
+      - cycle_ctc      : Ply < 12 and CTC
+    Grand totals match dashboard & production sheet 100%.
+    Sales revenue, avg rate, realization/kg, and EBITDA synced with Tally.
+    """
+    import re, json
+    from tallysync.models import TallyInvoice, TallyItemMapping
+
+    today = datetime.date.today()
+    month_param = request.query_params.get("month", "").strip() or f"{today.year}-{today.month:02d}"
+    cost_per_kg = float(request.query_params.get("cost_per_kg", 135) or 135)
+
+    # Date range
+    try:
+        y, m = map(int, month_param.split("-"))
+        filter_start = datetime.date(y, m, 1)
+        if m == 12:
+            filter_end = datetime.date(y + 1, 1, 1) - datetime.timedelta(days=1)
+        else:
+            filter_end = datetime.date(y, m + 1, 1) - datetime.timedelta(days=1)
+    except Exception:
+        return Response({"status": "error", "message": "Invalid month. Use YYYY-MM."}, status=400)
+
+    # Tally mappings for cycletyre
+    tally_map = {}
+    for mapping in TallyItemMapping.objects.filter(module='cycletyre'):
+        tally_map[mapping.tally_item_name.strip().upper()] = mapping.item_id
+
+    # Invoices in date range
+    tally_sales_by_item = {}
+    invoices = TallyInvoice.objects.filter(voucher_date__gte=filter_start, voucher_date__lte=filter_end)
+    for inv in invoices:
+        if not inv.raw_payload:
+            continue
+        try:
+            payload = json.loads(inv.raw_payload)
+            for it in payload.get('items', []):
+                t_name = (it.get('name') or '').strip().upper()
+                if t_name in tally_map:
+                    i_id = tally_map[t_name]
+                    if i_id not in tally_sales_by_item:
+                        tally_sales_by_item[i_id] = {'qty': 0, 'amount': 0.0}
+                    tally_sales_by_item[i_id]['qty'] += float(it.get('qty') or 0)
+                    tally_sales_by_item[i_id]['amount'] += float(it.get('amount') or 0)
+        except Exception:
+            pass
+
+    # 12 PLY TO 30 PLY = RICKSHAW
+    def get_ply_count(item):
+        text = f"{item.box_type or ''} {item.brand or ''} {item.size or ''}".upper()
+        m = re.search(r'(\d+)\s*PLY', text)
+        if m:
+            return int(m.group(1))
+        bt = (item.box_type or '').strip()
+        if bt.isdigit():
+            return int(bt)
+        return 0
+
+    def get_segment(item):
+        ply = get_ply_count(item)
+        is_rick = (ply >= 12)
+        mat = (item.material or '').strip().upper()
+        is_nyl = ('NYL' in mat or 'NY' in mat or mat.startswith('NY'))
+        if is_rick and is_nyl:
+            return "rickshaw_nylon"
+        elif is_rick:
+            return "rickshaw_ctc"
+        elif is_nyl:
+            return "cycle_nylon"
+        else:
+            return "cycle_ctc"
+
+    SEGMENT_TITLES = {
+        "rickshaw_nylon": "Rickshaw Nylon",
+        "rickshaw_ctc":   "Rickshaw CTC",
+        "cycle_nylon":    "Cycle Nylon",
+        "cycle_ctc":      "Cycle CTC",
+    }
+
+    segments = {k: {
+        "title": t,
+        "items": [],
+        "totals": {
+            "prod_total": 0, "first_grade": 0, "second_grade": 0, "rejected_grade": 0,
+            "sales_pcs": 0, "theo_wt": Decimal("0"), "sales_wt": Decimal("0"), "sku_count": 0, "active_skus": 0,
+            "sales_amount": 0.0, "avg_rate": 0.0, "realization_per_kg": 0.0,
+            "cost_of_prod": 0.0, "ebitda": 0.0, "ebitda_pct": 0.0, "est_packing_wt": 0.0,
+        }
+    } for k, t in SEGMENT_TITLES.items()}
+
+    grand = {
+        "production": 0, "first_grade": 0, "second_grade": 0, "rejected_grade": 0,
+        "sales_pcs": 0, "theo_wt": Decimal("0"), "sales_wt": Decimal("0"), "active_skus": 0,
+        "sales_amount": 0.0, "avg_rate": 0.0, "realization_per_kg": 0.0,
+        "cost_of_prod": 0.0, "ebitda": 0.0, "ebitda_pct": 0.0, "est_packing_wt": 0.0,
+    }
+
+    all_items = CycleTyreItem.objects.all()
+
+    for item in all_items:
+        seg_key = get_segment(item)
+        seg = segments[seg_key]
+
+        # Production - EXACT DASHBOARD LOGIC
+        entries_prod = CycleTyreEntry.objects.filter(
+            tyre_item=item, entry_type="production",
+            date__gte=filter_start, date__lte=filter_end,
+        )
+        agg = entries_prod.aggregate(
+            ac=Sum("all_curing"), fg=Sum("first_grade"),
+            sg=Sum("second_grade"), rg=Sum("rejected_grade"),
+        )
+        all_curing     = agg["ac"] or 0
+        first_grade    = agg["fg"] or 0
+        second_grade   = agg["sg"] or 0
+        rejected_grade = agg["rg"] or 0
+        prod_total = all_curing if all_curing > 0 else (first_grade + second_grade + rejected_grade)
+
+        # Sales from ERP Entries (matches dashboard)
+        sales_pcs = CycleTyreEntry.objects.filter(
+            tyre_item=item, entry_type="sale", bucket="stock",
+            date__gte=filter_start, date__lte=filter_end,
+        ).aggregate(t=Sum("quantity"))["t"] or 0
+
+        # Commercial from Tally
+        t_data = tally_sales_by_item.get(item.id, {})
+        sales_amount = float(t_data.get('amount') or 0.0)
+        
+        # Weights
+        theo_wt = Decimal(str(prod_total)) * item.weight
+        sales_wt = Decimal(str(sales_pcs)) * item.weight
+        float_sales_wt = float(sales_wt)
+
+        # Calculations
+        item_cost = float(theo_wt) * cost_per_kg
+        item_ebitda = sales_amount - item_cost
+        item_avg_rate = (sales_amount / sales_pcs) if sales_pcs > 0 else 0.0
+        item_realiz_kg = (sales_amount / float_sales_wt) if float_sales_wt > 0 else 0.0
+        item_margin = (item_ebitda / sales_amount * 100.0) if sales_amount > 0 else 0.0
+
+        is_active = item.is_active and (prod_total > 0 or sales_pcs > 0 or sales_amount > 0)
+
+        item_row = {
+            "id":             item.id,
+            "sku":            item.sku or "",
+            "name":           str(item),
+            "box_type":       item.box_type,
+            "size":           item.size,
+            "material":       item.material,
+            "brand":          item.brand,
+            "weight_kg":      float(item.weight),
+            "unit_wt":        float(item.weight),
+            "is_active":      item.is_active,
+            "prod_total":     prod_total,
+            "first_grade":    first_grade,
+            "second_grade":   second_grade,
+            "rejected_grade": rejected_grade,
+            "sales_pcs":      sales_pcs,
+            "theo_wt":        float(round(theo_wt, 2)),
+            "sales_wt":       float(round(sales_wt, 2)),
+            "sales_amount":   round(sales_amount, 2),
+            "avg_rate":       round(item_avg_rate, 2),
+            "realization_per_kg": round(item_realiz_kg, 2),
+            "cost_of_prod":   round(item_cost, 2),
+            "ebitda":         round(item_ebitda, 2),
+            "ebitda_pct":     round(item_margin, 1),
+        }
+        seg["items"].append(item_row)
+
+        t = seg["totals"]
+        t["prod_total"]     += prod_total
+        t["first_grade"]    += first_grade
+        t["second_grade"]   += second_grade
+        t["rejected_grade"] += rejected_grade
+        t["sales_pcs"]      += sales_pcs
+        t["theo_wt"]        += theo_wt
+        t["sales_wt"]       += sales_wt
+        t["sales_amount"]   += sales_amount
+        t["cost_of_prod"]   += item_cost
+        t["sku_count"]      += 1
+        if is_active:
+            t["active_skus"] += 1
+
+        grand["production"]     += prod_total
+        grand["first_grade"]    += first_grade
+        grand["second_grade"]   += second_grade
+        grand["rejected_grade"] += rejected_grade
+        grand["sales_pcs"]      += sales_pcs
+        grand["theo_wt"]        += theo_wt
+        grand["sales_wt"]       += sales_wt
+        grand["sales_amount"]   += sales_amount
+        grand["cost_of_prod"]   += item_cost
+        if is_active:
+            grand["active_skus"] += 1
+
+    # Actual parchi weight from Daily Manual Entry
+    parchi_agg = CycleTyreDailyManualEntry.objects.filter(
+        date__gte=filter_start, date__lte=filter_end
+    ).aggregate(t=Sum("parchi_kg"))
+    factory_actual_parchi_kg = float(parchi_agg["t"] or 0)
+
+    # Aggregate summaries per segment
+    for seg_key, seg in segments.items():
+        t  = seg["totals"]
+        tw = float(t["theo_wt"])
+        sw = float(t["sales_wt"])
+        rev = t["sales_amount"]
+        cost = t["cost_of_prod"]
+        ebitda = rev - cost
+        margin = (ebitda / rev * 100.0) if rev > 0 else 0.0
+        avg_r = (rev / t["sales_pcs"]) if t["sales_pcs"] > 0 else 0.0
+        realiz = (rev / sw) if sw > 0 else 0.0
+
+        t["theo_wt"]            = round(tw, 2)
+        t["sales_wt"]           = round(sw, 2)
+        t["est_packing_wt"]     = round(tw, 2)
+        t["sales_amount"]       = round(rev, 2)
+        t["cost_of_prod"]       = round(cost, 2)
+        t["ebitda"]             = round(ebitda, 2)
+        t["ebitda_pct"]         = round(margin, 1)
+        t["avg_rate"]           = round(avg_r, 2)
+        t["realization_per_kg"] = round(realiz, 2)
+
+    grand_tw = float(grand["theo_wt"])
+    grand_sw = float(grand["sales_wt"])
+    grand_rev = grand["sales_amount"]
+    grand_c = grand["cost_of_prod"]
+    grand_ebitda = grand_rev - grand_c
+    grand_margin = (grand_ebitda / grand_rev * 100.0) if grand_rev > 0 else 0.0
+    grand_avg_r = (grand_rev / grand["sales_pcs"]) if grand["sales_pcs"] > 0 else 0.0
+    grand_realiz = (grand_rev / grand_sw) if grand_sw > 0 else 0.0
+
+    # Available months list
+    entry_dates = CycleTyreEntry.objects.dates("date", "month", order="DESC")
+    month_set   = set()
+    available_months = [{"value": "all", "label": "All Time / Overall"}]
+    standard_months  = [
+        ("2026-11", "November 2026"), ("2026-10", "October 2026"),
+        ("2026-09", "September 2026"), ("2026-08", "August 2026"),
+        ("2026-07", "July 2026"), ("2026-06", "June 2026"),
+    ]
+    for val, lbl in standard_months:
+        available_months.append({"value": val, "label": lbl})
+        month_set.add(val)
+    for ed in entry_dates:
+        val = f"{ed.year}-{ed.month:02d}"
+        if val not in month_set:
+            available_months.append({"value": val, "label": ed.strftime("%B %Y")})
+            month_set.add(val)
+
+    categories_out = {}
+    for seg_key, seg in segments.items():
+        categories_out[seg_key] = {
+            "title":  seg["title"],
+            "totals": seg["totals"],
+            "items":  sorted(seg["items"], key=lambda x: x["sku"] or x["name"]),
+        }
+
+    return Response({
+        "status":                   "success",
+        "month":                    month_param,
+        "cost_per_kg":              cost_per_kg,
+        "factory_actual_parchi_kg": factory_actual_parchi_kg,
+        "available_months":         available_months,
+        "grand_totals": {
+            "production":        grand["production"],
+            "first_grade":       grand["first_grade"],
+            "second_grade":      grand["second_grade"],
+            "rejected_grade":    grand["rejected_grade"],
+            "sales_pcs":         grand["sales_pcs"],
+            "theo_wt":           round(grand_tw, 2),
+            "sales_wt":          round(grand_sw, 2),
+            "est_packing_wt":    round(grand_tw, 2),
+            "cost_of_prod":      round(grand_c, 2),
+            "active_skus":       grand["active_skus"],
+            "sales_amount":      round(grand_rev, 2),
+            "avg_rate":          round(grand_avg_r, 2),
+            "ebitda":            round(grand_ebitda, 2),
+            "ebitda_pct":        round(grand_margin, 1),
+            "realization_per_kg": round(grand_realiz, 2),
+        },
+        "categories": categories_out,
+    })

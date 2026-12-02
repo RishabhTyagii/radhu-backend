@@ -1,4 +1,4 @@
-import json
+﻿import json
 import datetime
 from decimal import Decimal, InvalidOperation
 
@@ -31,8 +31,7 @@ def _to_decimal(value):
 
 def _reduce_stock_for_item(module, item, qty, voucher_number, voucher_date, party_name, tally_item_name="", pending_id=None):
     """Create a sale/dispatch entry for this item, reducing its appropriate stock bucket:
-       - Export bills (RI/EX/ prefix): deduct from on_hold_export stock (tyre only)
-       - 1st Grade / Main Stock
+       - 1st Grade / Main Stock (including export dispatches)
        - B Grade (2nd Grade Stock)
        - C Grade (3rd Grade / Reject / RFM Stock)
     """
@@ -47,11 +46,20 @@ def _reduce_stock_for_item(module, item, qty, voucher_number, voucher_date, part
 
     name_lower = str(tally_item_name or "").lower()
 
-    is_c_grade = (category_override == "cgrade") or any(k in name_lower for k in ["c grade", "c-grade", "3rd grade", "3rd", "c_grade", "c.grade", "reject"])
+    item_size_lower = (getattr(item, "size", "") or "").strip().lower()
+    item_brand_lower = (getattr(item, "brand", "") or "").strip().lower()
+    is_c_grade = (category_override == "cgrade") or any(k in name_lower for k in ["c grade", "c-grade", "3rd grade", "3rd", "c_grade", "c.grade", "reject", "scrap", "scarp"]) or ("c-grade" in item_size_lower)
     is_b_grade = ((category_override == "bgrade") or any(k in name_lower for k in ["b grade", "b-grade", "2nd grade", "2nd", "b_grade", "b.grade"])) and not is_c_grade
+    is_rfm = ("rfm" in name_lower) or ("return from market" in name_lower) or ((item_size_lower == "rfm" or "return from market" in item_brand_lower) and not is_b_grade and not is_c_grade)
 
-    # Detect Export bills by voucher number prefix RI/EX/
-    is_export = str(voucher_number or "").upper().startswith("RI/EX/")
+    # Detect Export bills by voucher number prefix RI/EX/, EX/, or party name
+    vch_upper = str(voucher_number or "").upper().strip()
+    is_export = (
+        vch_upper.startswith("RI/EX/") or 
+        vch_upper.startswith("EX/") or 
+        "/EX/" in vch_upper or 
+        "EXPORT" in str(party_name or "").upper()
+    )
 
     base_remark = f"Tally auto-sync | Party: {party_name or '-'}"
     if is_export:
@@ -59,13 +67,7 @@ def _reduce_stock_for_item(module, item, qty, voucher_number, voucher_date, part
 
     if module == "tyre":
         from stock.models import DailyEntry
-        if is_export:
-            # Export bills → deduct from on_hold_export
-            bucket = "on_hold_export"
-            current = getattr(item, "on_hold_export", 0) or 0
-            stock_field = "on_hold_export"
-            remark = f"{base_remark} [Export On-Hold Stock]"
-        elif is_c_grade:
+        if is_c_grade:
             bucket = "third_stock"
             current = getattr(item, "third_stock", 0)
             stock_field = "third_stock"
@@ -114,7 +116,12 @@ def _reduce_stock_for_item(module, item, qty, voucher_number, voucher_date, part
 
     elif module == "cycletyre":
         from cycletyres.models import CycleTyreEntry
-        if is_c_grade:
+        if is_rfm:
+            bucket = "rfm_stock"
+            current = item.rfm_stock
+            stock_field = "rfm_stock"
+            remark = f"{base_remark} [RFM Stock]"
+        elif is_c_grade:
             bucket = "rejected_stock"
             current = getattr(item, "rejected_stock", 0)
             stock_field = "rejected_stock"
@@ -257,12 +264,35 @@ def tally_webhook(request):
     for line in items:
         items_sum += _to_decimal(line.get("amount", 0))
 
-    if items_sum > 0:
+    # Auto calculate GST & Taxable if tool sent 0.0 or missing
+    if gst_total <= 0 and total_val > 0:
+        pos_upper = (place_of_supply or "").strip().upper()
+        state_upper = (state_name or "").strip().upper()
+        gstin_upper = (party_gstin or "").strip().upper()
+        is_up = ("UTTAR PRADESH" in pos_upper or "UTTAR PRADESH" in state_upper or pos_upper == "UP" or gstin_upper.startswith("09"))
+
+        calc_taxable = round(total_val / Decimal("1.28"), 2)
+        calc_gst = total_val - calc_taxable
+        taxable_val = calc_taxable
+
+        if is_up:
+            cgst_val = round(calc_gst / 2, 2)
+            sgst_val = calc_gst - cgst_val
+            igst_val = Decimal("0.00")
+        else:
+            cgst_val = Decimal("0.00")
+            sgst_val = Decimal("0.00")
+            igst_val = calc_gst
+        gst_total = calc_gst
+    elif items_sum > 0 and taxable_val <= 0:
         taxable_val = items_sum
     elif (taxable_val == total_val and gst_total > 0) or taxable_val <= 0:
         taxable_val = max(total_val - gst_total, Decimal("0"))
 
     payload["taxable_value"] = float(taxable_val)
+    payload["cgst"] = float(cgst_val)
+    payload["sgst"] = float(sgst_val)
+    payload["igst"] = float(igst_val)
 
     # Check if invoice already exists - if so, update fields without double deducting stock
     existing = TallyInvoice.objects.filter(voucher_number=voucher_number).first()
