@@ -2782,3 +2782,496 @@ def daily_stock_sheet_excel(request):
 
     return response
 
+
+
+
+def _parse_monthly_report_bounds(month_str, start_str, end_str):
+    """Resolve (start_date, end_date, label, filename_slug) from query params."""
+    import calendar
+    today = datetime.date.today()
+
+    if start_str and end_str:
+        try:
+            s_dt = datetime.date.fromisoformat(start_str.strip())
+            e_dt = datetime.date.fromisoformat(end_str.strip())
+            if s_dt > e_dt:
+                s_dt, e_dt = e_dt, s_dt
+            label = f"{s_dt.strftime('%d %b %Y').upper()} TO {e_dt.strftime('%d %b %Y').upper()}"
+            slug = f"{s_dt.strftime('%Y-%m-%d')}_to_{e_dt.strftime('%Y-%m-%d')}"
+            return s_dt, e_dt, label, slug
+        except ValueError:
+            pass
+
+    target_ym = (month_str or "").strip() or f"{today.year}-{today.month:02d}"
+    try:
+        yr, mo = [int(p) for p in target_ym.split("-")[:2]]
+        last_day = calendar.monthrange(yr, mo)[1]
+        s_dt = datetime.date(yr, mo, 1)
+        e_dt = datetime.date(yr, mo, last_day)
+    except (ValueError, IndexError):
+        last_day = calendar.monthrange(today.year, today.month)[1]
+        s_dt = datetime.date(today.year, today.month, 1)
+        e_dt = datetime.date(today.year, today.month, last_day)
+
+    label = s_dt.strftime("%B %Y").upper()
+    slug = s_dt.strftime("%B_%Y")
+    return s_dt, e_dt, label, slug
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def monthly_report_excel_view(request):
+    """
+    Generate & download the 4-sheet Raw Material Monthly Report (.xlsx):
+    Sheet 1: Monthly Summary (Opening, Total Inward, Total Usage, Closing, Kg, Cost)
+    Sheet 2: Group Summary
+    Sheet 3: Movement Only (active items with Inward > 0 or Usage > 0)
+    Sheet 4: Inward Register (individual receipt/purchase transactions)
+    Query params: ?month=YYYY-MM OR ?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD
+    """
+    from collections import OrderedDict
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+
+    start_date, end_date, period_label, file_slug = _parse_monthly_report_bounds(
+        request.GET.get("month"),
+        request.GET.get("start_date"),
+        request.GET.get("end_date"),
+    )
+
+    group_order = LEFT_SECTIONS + RIGHT_SECTIONS
+    group_rank = {name: idx for idx, name in enumerate(group_order)}
+    groups_qs = sorted(MaterialGroup.objects.all(), key=lambda g: (group_rank.get(g.name, 999), g.name))
+
+    grouped = OrderedDict()
+    total_mats = 0
+    for g in groups_qs:
+        items_list = []
+        for m in g.materials.all().order_by("id"):
+            prev = StockEntry.objects.filter(material=m, date__lt=start_date).order_by("-date", "-id").first()
+            period_entries = StockEntry.objects.filter(
+                material=m, date__gte=start_date, date__lte=end_date
+            ).order_by("date", "id")
+
+            if period_entries.exists():
+                opening = float(period_entries.first().opening)
+                agg = period_entries.aggregate(
+                    inw=Sum("received_quantity"),
+                    usd=Sum("used_quantity"),
+                    cst=Sum("total_cost"),
+                )
+                inward = float(agg["inw"] or 0)
+                used = float(agg["usd"] or 0)
+                closing = float(period_entries.last().closing)
+                total_cost = float(agg["cst"] or 0)
+            else:
+                opening = float(prev.closing) if prev else 0.0
+                inward = 0.0
+                used = 0.0
+                closing = opening
+                total_cost = 0.0
+
+            items_list.append({
+                "group": g.name,
+                "name": m.name,
+                "unit": m.unit,
+                "per_bag": float(m.per_bag or 0),
+                "opening": round(opening, 2),
+                "inward": round(inward, 2),
+                "used": round(used, 2),
+                "closing": round(closing, 2),
+                "total_cost": round(total_cost, 2),
+            })
+            total_mats += 1
+        if items_list:
+            grouped[g.name] = items_list
+
+    inward_txns = []
+    inw_qs = StockEntry.objects.select_related("material", "material__group").filter(
+        date__gte=start_date, date__lte=end_date, received_quantity__gt=0
+    ).order_by("date", "material__group__name", "material__name")
+    for e in inw_qs:
+        inward_txns.append({
+            "date": str(e.date),
+            "group": e.material.group.name,
+            "material": e.material.name,
+            "received_quantity": round(float(e.received_quantity), 2),
+            "unit": e.material.unit,
+            "rate_per_unit": round(float(e.rate_per_unit or 0), 2),
+            "total_cost": round(float(e.total_cost or 0), 2),
+            "supplier_name": e.supplier_name or "",
+            "bill_challan_no": e.bill_challan_no or "",
+            "vehicle_no": e.vehicle_no or "",
+            "notes": e.notes or "",
+        })
+
+    wb = openpyxl.Workbook()
+
+    thin = Side(border_style="thin", color="CBD5E1")
+    med = Side(border_style="medium", color="94A3B8")
+    border_cell = Border(left=thin, right=thin, top=thin, bottom=thin)
+    border_total = Border(left=thin, right=thin, top=med, bottom=med)
+
+    font_title = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+    font_sub = Font(name="Calibri", size=10, italic=True, color="475569")
+    font_hdr = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    font_grp = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    font_subtot = Font(name="Calibri", size=10, bold=True, color="1E293B")
+    font_data = Font(name="Calibri", size=10, color="0F172A")
+    font_bold = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    font_inw = Font(name="Calibri", size=10, bold=True, color="047857")
+    font_used = Font(name="Calibri", size=10, bold=True, color="B45309")
+    font_neg = Font(name="Calibri", size=10, bold=True, color="DC2626")
+    font_tot = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+
+    fill_navy = PatternFill("solid", fgColor="0F172A")
+    fill_hdr = PatternFill("solid", fgColor="1E293B")
+    fill_sub = PatternFill("solid", fgColor="F1F5F9")
+    fill_grp = PatternFill("solid", fgColor="E0F2FE")
+    fill_subtot = PatternFill("solid", fgColor="F8FAFC")
+    fill_zebra = PatternFill("solid", fgColor="FCFCFD")
+    fill_white = PatternFill("solid", fgColor="FFFFFF")
+    fill_neg = PatternFill("solid", fgColor="FEE2E2")
+    fill_inw_bg = PatternFill("solid", fgColor="ECFDF5")
+    fill_used_bg = PatternFill("solid", fgColor="FFFBEB")
+    fill_close_bg = PatternFill("solid", fgColor="EFF6FF")
+
+    short_period = start_date.strftime("%b %Y")
+    start_lbl = start_date.strftime("%d-%b")
+    end_lbl = end_date.strftime("%d-%b")
+    summary_sheet_name = f"{short_period} Summary"[:31]
+
+    # ── SHEET 1: Monthly Summary ───────────────────────────────────────────────
+    ws = wb.active
+    ws.title = summary_sheet_name
+    ws.views.sheetView[0].showGridLines = True
+
+    ws.merge_cells("A1:M1")
+    ws["A1"] = f"RADHU INDUSTRIES — RAW MATERIAL MONTHLY STOCK REPORT ({period_label})"
+    ws["A1"].font = font_title
+    ws["A1"].fill = fill_navy
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 28
+
+    ws.merge_cells("A2:M2")
+    ws["A2"] = (
+        f"Period: {start_date.strftime('%d-%b-%Y')} to {end_date.strftime('%d-%b-%Y')}  |  "
+        "Formula: Closing = Opening + Total Inward - Total Usage  |  Units vary by category (Bags / Kg / Pcs)"
+    )
+    ws["A2"].font = font_sub
+    ws["A2"].fill = fill_sub
+    ws["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[2].height = 20
+
+    headers = [
+        "#", "Category", "Material Name", "Unit", "Per Bag (Kg)",
+        f"Opening ({start_lbl})", "Total Inward", "Total Usage", f"Closing ({end_lbl})",
+        "Inward (Kg)", "Usage (Kg)", "Closing (Kg)", "Inward Value (Rs)"
+    ]
+    ws.row_dimensions[3].height = 26
+    for col_idx, h in enumerate(headers, 1):
+        c = ws.cell(3, col_idx, h)
+        c.font = font_hdr
+        c.fill = fill_hdr
+        c.border = border_cell
+        c.alignment = Alignment(
+            horizontal="center" if col_idx in (1, 4) else ("left" if col_idx in (2, 3) else "right"),
+            vertical="center",
+            wrap_text=True,
+        )
+
+    curr_row = 4
+    sno = 1
+    group_subtot_rows = []
+    flat_materials = []
+
+    for grp_name, items in grouped.items():
+        ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=13)
+        gc = ws.cell(curr_row, 1, f"{grp_name.upper()} ({len(items)} items)")
+        gc.font = font_grp
+        gc.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        for ci in range(1, 14):
+            ws.cell(curr_row, ci).fill = fill_grp
+            ws.cell(curr_row, ci).border = border_cell
+        ws.row_dimensions[curr_row].height = 21
+        curr_row += 1
+
+        start_item_row = curr_row
+        for idx, it in enumerate(items):
+            flat_materials.append(it)
+            row_fill = fill_white if idx % 2 == 0 else fill_zebra
+            ws.row_dimensions[curr_row].height = 19
+
+            ws.cell(curr_row, 1, sno).alignment = Alignment(horizontal="center", vertical="center")
+            ws.cell(curr_row, 2, grp_name).alignment = Alignment(horizontal="left", vertical="center")
+            ws.cell(curr_row, 3, it["name"]).alignment = Alignment(horizontal="left", vertical="center")
+            ws.cell(curr_row, 4, it["unit"]).alignment = Alignment(horizontal="center", vertical="center")
+            ws.cell(curr_row, 5, it["per_bag"] if it["per_bag"] > 0 else None).number_format = "#,##0.00"
+            ws.cell(curr_row, 6, it["opening"]).number_format = "#,##0.00"
+            ws.cell(curr_row, 7, it["inward"]).number_format = "#,##0.00"
+            ws.cell(curr_row, 8, it["used"]).number_format = "#,##0.00"
+            ws.cell(curr_row, 9, f"=F{curr_row}+G{curr_row}-H{curr_row}").number_format = "#,##0.00"
+            ws.cell(curr_row, 10, f'=IF(E{curr_row}>0,G{curr_row}*E{curr_row},IF(LOWER(D{curr_row})="kg",G{curr_row},""))').number_format = "#,##0.00"
+            ws.cell(curr_row, 11, f'=IF(E{curr_row}>0,H{curr_row}*E{curr_row},IF(LOWER(D{curr_row})="kg",H{curr_row},""))').number_format = "#,##0.00"
+            ws.cell(curr_row, 12, f'=IF(E{curr_row}>0,I{curr_row}*E{curr_row},IF(LOWER(D{curr_row})="kg",I{curr_row},""))').number_format = "#,##0.00"
+            ws.cell(curr_row, 13, it["total_cost"] if it["total_cost"] > 0 else 0).number_format = "#,##0.00"
+
+            for ci in range(1, 14):
+                cell = ws.cell(curr_row, ci)
+                cell.font = font_data
+                cell.fill = row_fill
+                cell.border = border_cell
+                if ci >= 5:
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+
+            if it["inward"] > 0:
+                ws.cell(curr_row, 7).font = font_inw
+                ws.cell(curr_row, 7).fill = fill_inw_bg
+            if it["used"] > 0:
+                ws.cell(curr_row, 8).font = font_used
+                ws.cell(curr_row, 8).fill = fill_used_bg
+            if it["closing"] < 0:
+                ws.cell(curr_row, 9).font = font_neg
+                ws.cell(curr_row, 9).fill = fill_neg
+            else:
+                ws.cell(curr_row, 9).font = font_bold
+                ws.cell(curr_row, 9).fill = fill_close_bg
+
+            sno += 1
+            curr_row += 1
+
+        end_item_row = curr_row - 1
+        ws.row_dimensions[curr_row].height = 20
+        ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=5)
+        ws.cell(curr_row, 1, f"{grp_name} Subtotal").alignment = Alignment(horizontal="right", vertical="center")
+        for ci in range(6, 14):
+            col_l = get_column_letter(ci)
+            ws.cell(curr_row, ci, f"=SUM({col_l}{start_item_row}:{col_l}{end_item_row})").number_format = "#,##0.00"
+            ws.cell(curr_row, ci).alignment = Alignment(horizontal="right", vertical="center")
+        for ci in range(1, 14):
+            ws.cell(curr_row, ci).font = font_subtot
+            ws.cell(curr_row, ci).fill = fill_subtot
+            ws.cell(curr_row, ci).border = border_total
+
+        group_subtot_rows.append((grp_name, curr_row, len(items)))
+        curr_row += 1
+
+    ws.row_dimensions[curr_row].height = 24
+    ws.merge_cells(start_row=curr_row, start_column=1, end_row=curr_row, end_column=5)
+    ws.cell(curr_row, 1, f"GRAND TOTAL (ALL {total_mats} MATERIALS)").alignment = Alignment(horizontal="right", vertical="center")
+    if group_subtot_rows:
+        for ci in range(6, 14):
+            col_l = get_column_letter(ci)
+            refs = ",".join(f"{col_l}{r}" for _, r, _ in group_subtot_rows)
+            ws.cell(curr_row, ci, f"=SUM({refs})").number_format = "#,##0.00"
+            ws.cell(curr_row, ci).alignment = Alignment(horizontal="right", vertical="center")
+    for ci in range(1, 14):
+        ws.cell(curr_row, ci).font = font_tot
+        ws.cell(curr_row, ci).fill = fill_navy
+        ws.cell(curr_row, ci).border = border_total
+
+    ws.freeze_panes = "D4"
+    widths_s1 = [5, 18, 34, 8, 12, 16, 17, 17, 17, 14, 14, 14, 17]
+    for idx, w in enumerate(widths_s1, 1):
+        ws.column_dimensions[get_column_letter(idx)].width = w
+    ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+
+    # ── SHEET 2: Group Summary ─────────────────────────────────────────────────
+    ws2 = wb.create_sheet("Group Summary")
+    ws2.merge_cells("A1:J1")
+    ws2["A1"] = f"RAW MATERIAL — GROUP-WISE MONTHLY SUMMARY ({period_label})"
+    ws2["A1"].font = font_title
+    ws2["A1"].fill = fill_navy
+    ws2["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws2.row_dimensions[1].height = 28
+
+    g_headers = [
+        "#", "Category / Group", "Items",
+        f"Opening ({start_lbl})", "Total Inward", "Total Usage", f"Closing ({end_lbl})",
+        "Inward (Kg)", "Usage (Kg)", "Closing (Kg)"
+    ]
+    ws2.row_dimensions[2].height = 24
+    for ci, h in enumerate(g_headers, 1):
+        c = ws2.cell(2, ci, h)
+        c.font = font_hdr
+        c.fill = fill_hdr
+        c.border = border_cell
+        c.alignment = Alignment(horizontal="center" if ci in (1, 3) else ("left" if ci == 2 else "right"), vertical="center")
+
+    r2 = 3
+    for idx, (gname, srow, cnt) in enumerate(group_subtot_rows, 1):
+        ws2.row_dimensions[r2].height = 20
+        rf = fill_white if idx % 2 == 1 else fill_zebra
+        ws2.cell(r2, 1, idx).alignment = Alignment(horizontal="center", vertical="center")
+        ws2.cell(r2, 2, gname).alignment = Alignment(horizontal="left", vertical="center")
+        ws2.cell(r2, 3, cnt).alignment = Alignment(horizontal="center", vertical="center")
+        for ci, src_col in [(4, "F"), (5, "G"), (6, "H"), (7, "I"), (8, "J"), (9, "K"), (10, "L")]:
+            c = ws2.cell(r2, ci, f"='{summary_sheet_name}'!{src_col}{srow}")
+            c.number_format = "#,##0.00"
+            c.alignment = Alignment(horizontal="right", vertical="center")
+        for ci in range(1, 11):
+            ws2.cell(r2, ci).font = font_bold if ci in (2, 7) else font_data
+            ws2.cell(r2, ci).fill = rf
+            ws2.cell(r2, ci).border = border_cell
+        r2 += 1
+
+    ws2.row_dimensions[r2].height = 24
+    ws2.merge_cells(start_row=r2, start_column=1, end_row=r2, end_column=2)
+    ws2.cell(r2, 1, "GRAND TOTAL").alignment = Alignment(horizontal="right", vertical="center")
+    if r2 > 3:
+        ws2.cell(r2, 3, f"=SUM(C3:C{r2-1})").alignment = Alignment(horizontal="center", vertical="center")
+        for ci in range(4, 11):
+            cl = get_column_letter(ci)
+            c = ws2.cell(r2, ci, f"=SUM({cl}3:{cl}{r2-1})")
+            c.number_format = "#,##0.00"
+            c.alignment = Alignment(horizontal="right", vertical="center")
+    for ci in range(1, 11):
+        ws2.cell(r2, ci).font = font_tot
+        ws2.cell(r2, ci).fill = fill_navy
+        ws2.cell(r2, ci).border = border_total
+    for idx, w in enumerate([5, 24, 8, 17, 18, 18, 17, 15, 15, 15], 1):
+        ws2.column_dimensions[get_column_letter(idx)].width = w
+
+    # ── SHEET 3: Movement Only ─────────────────────────────────────────────────
+    ws3 = wb.create_sheet("Movement Only")
+    ws3.merge_cells("A1:L1")
+    ws3["A1"] = f"{period_label} — ITEMS WITH INWARD OR USAGE ACTIVITY"
+    ws3["A1"].font = font_title
+    ws3["A1"].fill = fill_navy
+    ws3["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws3.row_dimensions[1].height = 28
+
+    a_headers = headers[:12]
+    ws3.row_dimensions[2].height = 24
+    for ci, h in enumerate(a_headers, 1):
+        c = ws3.cell(2, ci, h)
+        c.font = font_hdr
+        c.fill = fill_hdr
+        c.border = border_cell
+        c.alignment = Alignment(horizontal="center" if ci in (1, 4) else ("left" if ci in (2, 3) else "right"), vertical="center")
+
+    active_mats = [m for m in flat_materials if m["inward"] > 0 or m["used"] > 0]
+    r3 = 3
+    for idx, it in enumerate(active_mats, 1):
+        ws3.row_dimensions[r3].height = 19
+        rf = fill_white if idx % 2 == 1 else fill_zebra
+        ws3.cell(r3, 1, idx).alignment = Alignment(horizontal="center", vertical="center")
+        ws3.cell(r3, 2, it["group"]).alignment = Alignment(horizontal="left", vertical="center")
+        ws3.cell(r3, 3, it["name"]).alignment = Alignment(horizontal="left", vertical="center")
+        ws3.cell(r3, 4, it["unit"]).alignment = Alignment(horizontal="center", vertical="center")
+        ws3.cell(r3, 5, it["per_bag"] if it["per_bag"] > 0 else None).number_format = "#,##0.00"
+        ws3.cell(r3, 6, it["opening"]).number_format = "#,##0.00"
+        ws3.cell(r3, 7, it["inward"]).number_format = "#,##0.00"
+        ws3.cell(r3, 8, it["used"]).number_format = "#,##0.00"
+        ws3.cell(r3, 9, f"=F{r3}+G{r3}-H{r3}").number_format = "#,##0.00"
+        ws3.cell(r3, 10, f'=IF(E{r3}>0,G{r3}*E{r3},IF(LOWER(D{r3})="kg",G{r3},""))').number_format = "#,##0.00"
+        ws3.cell(r3, 11, f'=IF(E{r3}>0,H{r3}*E{r3},IF(LOWER(D{r3})="kg",H{r3},""))').number_format = "#,##0.00"
+        ws3.cell(r3, 12, f'=IF(E{r3}>0,I{r3}*E{r3},IF(LOWER(D{r3})="kg",I{r3},""))').number_format = "#,##0.00"
+        for ci in range(1, 13):
+            c = ws3.cell(r3, ci)
+            c.font = font_data
+            c.fill = rf
+            c.border = border_cell
+            if ci >= 5:
+                c.alignment = Alignment(horizontal="right", vertical="center")
+        if it["inward"] > 0:
+            ws3.cell(r3, 7).font = font_inw
+            ws3.cell(r3, 7).fill = fill_inw_bg
+        if it["used"] > 0:
+            ws3.cell(r3, 8).font = font_used
+            ws3.cell(r3, 8).fill = fill_used_bg
+        if it["closing"] < 0:
+            ws3.cell(r3, 9).font = font_neg
+            ws3.cell(r3, 9).fill = fill_neg
+        else:
+            ws3.cell(r3, 9).font = font_bold
+            ws3.cell(r3, 9).fill = fill_close_bg
+        r3 += 1
+
+    ws3.row_dimensions[r3].height = 24
+    ws3.merge_cells(start_row=r3, start_column=1, end_row=r3, end_column=5)
+    ws3.cell(r3, 1, f"TOTAL ({len(active_mats)} ACTIVE ITEMS)").alignment = Alignment(horizontal="right", vertical="center")
+    if r3 > 3:
+        for ci in range(6, 13):
+            cl = get_column_letter(ci)
+            c = ws3.cell(r3, ci, f"=SUM({cl}3:{cl}{r3-1})")
+            c.number_format = "#,##0.00"
+            c.alignment = Alignment(horizontal="right", vertical="center")
+    for ci in range(1, 13):
+        ws3.cell(r3, ci).font = font_tot
+        ws3.cell(r3, ci).fill = fill_navy
+        ws3.cell(r3, ci).border = border_total
+    ws3.freeze_panes = "D3"
+    for idx, w in enumerate(widths_s1[:12], 1):
+        ws3.column_dimensions[get_column_letter(idx)].width = w
+
+    # ── SHEET 4: Inward Register ───────────────────────────────────────────────
+    ws4 = wb.create_sheet("Inward Register")
+    ws4.merge_cells("A1:L1")
+    ws4["A1"] = f"{period_label} — RAW MATERIAL INWARD / PURCHASE REGISTER"
+    ws4["A1"].font = font_title
+    ws4["A1"].fill = fill_navy
+    ws4["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws4.row_dimensions[1].height = 28
+
+    i_headers = [
+        "#", "Date", "Category", "Material Name", "Qty Received", "Unit",
+        "Rate (Rs/Unit)", "Total Cost (Rs)", "Supplier", "Bill / Challan No", "Vehicle No", "Notes"
+    ]
+    ws4.row_dimensions[2].height = 24
+    for ci, h in enumerate(i_headers, 1):
+        c = ws4.cell(2, ci, h)
+        c.font = font_hdr
+        c.fill = fill_hdr
+        c.border = border_cell
+        c.alignment = Alignment(horizontal="center" if ci in (1, 2, 6) else ("right" if ci in (5, 7, 8) else "left"), vertical="center")
+
+    r4 = 3
+    for idx, tx in enumerate(inward_txns, 1):
+        ws4.row_dimensions[r4].height = 19
+        rf = fill_white if idx % 2 == 1 else fill_zebra
+        ws4.cell(r4, 1, idx).alignment = Alignment(horizontal="center", vertical="center")
+        ws4.cell(r4, 2, tx["date"]).alignment = Alignment(horizontal="center", vertical="center")
+        ws4.cell(r4, 3, tx["group"]).alignment = Alignment(horizontal="left", vertical="center")
+        ws4.cell(r4, 4, tx["material"]).alignment = Alignment(horizontal="left", vertical="center")
+        ws4.cell(r4, 5, tx["received_quantity"]).number_format = "#,##0.00"
+        ws4.cell(r4, 5).alignment = Alignment(horizontal="right", vertical="center")
+        ws4.cell(r4, 6, tx["unit"]).alignment = Alignment(horizontal="center", vertical="center")
+        ws4.cell(r4, 7, tx["rate_per_unit"] if tx["rate_per_unit"] > 0 else None).number_format = "#,##0.00"
+        ws4.cell(r4, 7).alignment = Alignment(horizontal="right", vertical="center")
+        ws4.cell(r4, 8, tx["total_cost"] if tx["total_cost"] > 0 else 0).number_format = "#,##0.00"
+        ws4.cell(r4, 8).alignment = Alignment(horizontal="right", vertical="center")
+        ws4.cell(r4, 9, tx["supplier_name"] or "-").alignment = Alignment(horizontal="left", vertical="center")
+        ws4.cell(r4, 10, tx["bill_challan_no"] or "-").alignment = Alignment(horizontal="left", vertical="center")
+        ws4.cell(r4, 11, tx["vehicle_no"] or "-").alignment = Alignment(horizontal="left", vertical="center")
+        ws4.cell(r4, 12, tx["notes"] or "-").alignment = Alignment(horizontal="left", vertical="center")
+        for ci in range(1, 13):
+            ws4.cell(r4, ci).font = font_inw if ci == 5 else font_data
+            ws4.cell(r4, ci).fill = rf
+            ws4.cell(r4, ci).border = border_cell
+        r4 += 1
+
+    ws4.row_dimensions[r4].height = 24
+    ws4.merge_cells(start_row=r4, start_column=1, end_row=r4, end_column=4)
+    ws4.cell(r4, 1, f"TOTAL ({len(inward_txns)} ENTRIES)").alignment = Alignment(horizontal="right", vertical="center")
+    if r4 > 3:
+        ws4.cell(r4, 5, f"=SUM(E3:E{r4-1})").number_format = "#,##0.00"
+        ws4.cell(r4, 5).alignment = Alignment(horizontal="right", vertical="center")
+        ws4.cell(r4, 8, f"=SUM(H3:H{r4-1})").number_format = "#,##0.00"
+        ws4.cell(r4, 8).alignment = Alignment(horizontal="right", vertical="center")
+    for ci in range(1, 13):
+        ws4.cell(r4, ci).font = font_tot
+        ws4.cell(r4, ci).fill = fill_navy
+        ws4.cell(r4, ci).border = border_total
+    for idx, w in enumerate([5, 12, 18, 32, 14, 8, 14, 16, 24, 18, 14, 28], 1):
+        ws4.column_dimensions[get_column_letter(idx)].width = w
+
+    response = HttpResponse(content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    response["Content-Disposition"] = f'attachment; filename="Raw_Material_Report_{file_slug}.xlsx"'
+    wb.save(response)
+    return response

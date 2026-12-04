@@ -27,4 +27,5 @@ urlpatterns = [
     # Factory Format Daily Stock Sheet & Excel Export
     path('daily-sheet/', views.daily_stock_sheet_view, name='daily-stock-sheet'),
     path('daily-sheet/export-excel/', views.daily_stock_sheet_excel, name='daily-stock-sheet-excel'),
+    path('monthly-report/export-excel/', views.monthly_report_excel_view, name='monthly-report-excel'),
 ]
