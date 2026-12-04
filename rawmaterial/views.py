@@ -1837,49 +1837,43 @@ def material_passbook_view(request, pk):
             "received_by": e.received_by or "",
 
         })
-
-
-
     last_entry = StockEntry.objects.filter(material=mat).order_by("-date", "-id").first()
-
     curr_stock = float(last_entry.closing) if last_entry else 0.0
 
+    if rows:
+        opening_balance = rows[0]["opening"]
+        closing_balance = rows[-1]["closing"]
+    elif from_date:
+        prev_entry = StockEntry.objects.filter(material=mat, date__lt=from_date).order_by("-date", "-id").first()
+        opening_balance = float(prev_entry.closing) if prev_entry else 0.0
+        closing_balance = opening_balance
+    else:
+        opening_balance = 0.0
+        closing_balance = curr_stock
 
+    summary_payload = {
+        "opening_balance": round(opening_balance, 2),
+        "total_inward": round(total_inward, 2),
+        "total_used": round(total_outward, 2),
+        "total_outward": round(total_outward, 2),
+        "closing_balance": round(closing_balance, 2),
+        "total_purchase_cost": round(total_purchase_cost, 2),
+        "entries_count": len(rows),
+    }
 
     return Response({
-
         "material": {
-
             "id": mat.id,
-
             "name": mat.name,
-
             "group_name": mat.group.name,
-
             "unit": mat.unit,
-
             "minimum_stock": float(mat.minimum_stock),
-
             "standard_rate": float(mat.standard_rate or 0),
-
             "current_stock": curr_stock,
-
         },
-
         "transactions": rows,
-
-        "totals": {
-
-            "total_inward": round(total_inward, 2),
-
-            "total_outward": round(total_outward, 2),
-
-            "total_purchase_cost": round(total_purchase_cost, 2),
-
-            "entries_count": len(rows),
-
-        }
-
+        "summary": summary_payload,
+        "totals": summary_payload,
     })
 
 
