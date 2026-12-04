@@ -1106,8 +1106,10 @@ def daily_summary(request):
         d["production_pcs"] += curing_qty
         d["theoretical_kg"] += Decimal(str(curing_qty)) * weight
 
+    from rawmaterial.models import MixingEntry
     manual_entries = {m.date: m for m in CycleTyreDailyManualEntry.objects.filter(date__gte=start_date, date__lte=end_date)}
-    all_dates = sorted(list(set(by_date.keys()).union(set(manual_entries.keys()))), reverse=True)
+    mixing_dict = {m.date: m for m in MixingEntry.objects.filter(date__gte=start_date, date__lte=end_date)}
+    all_dates = sorted(list(set(by_date.keys()).union(set(manual_entries.keys())).union(set(mixing_dict.keys()))), reverse=True)
 
     rows = []
     tot_prod_pcs, tot_pack_pcs = 0, 0
@@ -1122,7 +1124,22 @@ def daily_summary(request):
         # Packing PCS is purely manual
         packing_pcs_val = manual.packing_pcs if (manual and manual.packing_pcs is not None) else 0
         parchi_kg = manual.parchi_kg if manual else Decimal("0.00")
-        mixing_actual = manual.mixing_actual_compound if manual else Decimal("0.00")
+        mix_row = mixing_dict.get(d)
+        if mix_row:
+            mixing_actual = (
+                (mix_row.compound_ct or Decimal("0.00"))
+                + (mix_row.compound_cc or Decimal("0.00"))
+                + (mix_row.compound_crt or Decimal("0.00"))
+                + (mix_row.compound_ncc or Decimal("0.00"))
+                + (mix_row.compound_nct or Decimal("0.00"))
+                + (mix_row.compound_nrt or Decimal("0.00"))
+                + (mix_row.compound_tar or Decimal("0.00"))
+            )
+            if manual and manual.mixing_actual_compound != mixing_actual:
+                manual.mixing_actual_compound = mixing_actual
+                manual.save(update_fields=["mixing_actual_compound"])
+        else:
+            mixing_actual = manual.mixing_actual_compound if manual else Decimal("0.00")
         chakka = manual.chakka if manual else Decimal("0.00")
         calander = manual.calander_bias_cutt if manual else Decimal("0.00")
         packing_w = manual.packing_wastage if manual else Decimal("0.00")
