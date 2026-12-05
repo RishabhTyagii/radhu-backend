@@ -1,4 +1,4 @@
-import re
+﻿import re
 import datetime
 from decimal import Decimal
 from django.db import models
@@ -37,6 +37,19 @@ def _recalculate_tube_stocks():
         item.stock = p_stock - s_stock + a_stock
         item.rfm_stock = p_rfm - s_rfm + a_rfm
         item.save(update_fields=['stock', 'rfm_stock'])
+
+
+def _is_special_tube_item(item):
+    """Special RFM / Rejected tracking items isolated from main Cycle Tube table."""
+    sku = (item.sku or "").strip().upper()
+    sz = (item.size or "").strip().lower()
+    br = (item.brand or "").strip().lower()
+    return (
+        sku in ("CTBRFM1", "CTBRJ1")
+        or sz == "rfm"
+        or "return from market" in br
+        or "rejected" in sz
+    )
 
 
 @api_view(["GET"])
@@ -137,8 +150,17 @@ def dashboard(request):
             ).aggregate(t=Sum("quantity"))["t"] or 0
 
             closing_stock = prev_closing + month_prod - month_sale + month_adj
-            rfm = item.rfm_stock
-            total_stock_item = closing_stock + rfm
+            p_rfm_u = CycleTubeEntry.objects.filter(
+                tube_item=item, entry_type="production", bucket="rfm_stock", date__lte=filter_end
+            ).aggregate(t=Sum("quantity"))["t"] or 0
+            s_rfm_u = CycleTubeEntry.objects.filter(
+                tube_item=item, entry_type="sale", bucket="rfm_stock", date__lte=filter_end
+            ).aggregate(t=Sum("quantity"))["t"] or 0
+            a_rfm_u = CycleTubeEntry.objects.filter(
+                tube_item=item, entry_type="adjustment", bucket="rfm_stock", date__lte=filter_end
+            ).aggregate(t=Sum("quantity"))["t"] or 0
+            rfm = p_rfm_u - s_rfm_u + a_rfm_u
+            total_stock_item = closing_stock
 
         else:
             # All time
@@ -154,7 +176,7 @@ def dashboard(request):
 
             closing_stock = item.stock
             rfm = item.rfm_stock
-            total_stock_item = closing_stock + rfm
+            total_stock_item = closing_stock
 
         serialized = CycleTubeItemSerializer(item).data
         serialized.update({
@@ -167,12 +189,48 @@ def dashboard(request):
         })
         items_data.append(serialized)
 
-        tot_prev_closing += prev_closing
-        tot_month_prod += month_prod
-        tot_month_sale += month_sale
-        tot_closing_stock += closing_stock
         tot_rfm_stock += rfm
-        tot_total_stock += total_stock_item
+        if not _is_special_tube_item(item):
+            tot_prev_closing += prev_closing
+            tot_month_prod += month_prod
+            tot_month_sale += month_sale
+            tot_closing_stock += closing_stock
+            tot_total_stock += closing_stock
+
+    # Separate RFM (bucket='rfm_stock') & Rejected (CTBRJ1) summaries
+    rej_item = CycleTubeItem.objects.filter(Q(sku="CTBRJ1") | Q(size__icontains="rejected")).first()
+    if is_filtered_range and filter_start and filter_end:
+        rfm_p_prev = CycleTubeEntry.objects.filter(entry_type="production", bucket="rfm_stock", date__lt=filter_start).aggregate(t=Sum("quantity"))["t"] or 0
+        rfm_s_prev = CycleTubeEntry.objects.filter(entry_type="sale", bucket="rfm_stock", date__lt=filter_start).aggregate(t=Sum("quantity"))["t"] or 0
+        rfm_a_prev = CycleTubeEntry.objects.filter(entry_type="adjustment", bucket="rfm_stock", date__lt=filter_start).aggregate(t=Sum("quantity"))["t"] or 0
+        rfm_opening = rfm_p_prev - rfm_s_prev + rfm_a_prev
+
+        rfm_prod = CycleTubeEntry.objects.filter(entry_type="production", bucket="rfm_stock", date__gte=filter_start, date__lte=filter_end).aggregate(t=Sum("quantity"))["t"] or 0
+        rfm_sale = CycleTubeEntry.objects.filter(entry_type="sale", bucket="rfm_stock", date__gte=filter_start, date__lte=filter_end).aggregate(t=Sum("quantity"))["t"] or 0
+        rfm_adj = CycleTubeEntry.objects.filter(entry_type="adjustment", bucket="rfm_stock", date__gte=filter_start, date__lte=filter_end).aggregate(t=Sum("quantity"))["t"] or 0
+        tot_rfm_stock = rfm_opening + rfm_prod - rfm_sale + rfm_adj
+
+        if rej_item:
+            rej_p_prev = CycleTubeEntry.objects.filter(tube_item=rej_item, entry_type="production", bucket="stock", date__lt=filter_start).aggregate(t=Sum("quantity"))["t"] or 0
+            rej_s_prev = CycleTubeEntry.objects.filter(tube_item=rej_item, entry_type="sale", bucket="stock", date__lt=filter_start).aggregate(t=Sum("quantity"))["t"] or 0
+            rej_a_prev = CycleTubeEntry.objects.filter(tube_item=rej_item, entry_type="adjustment", bucket="stock", date__lt=filter_start).aggregate(t=Sum("quantity"))["t"] or 0
+            rej_opening = rej_p_prev - rej_s_prev + rej_a_prev
+            rej_sale = CycleTubeEntry.objects.filter(tube_item=rej_item, entry_type="sale", bucket="stock", date__gte=filter_start, date__lte=filter_end).aggregate(t=Sum("quantity"))["t"] or 0
+            rej_closing = rej_opening - rej_sale
+        else:
+            rej_opening = rej_sale = rej_closing = 0
+    else:
+        rfm_opening = 0
+        rfm_prod = CycleTubeEntry.objects.filter(entry_type="production", bucket="rfm_stock").aggregate(t=Sum("quantity"))["t"] or 0
+        rfm_sale = CycleTubeEntry.objects.filter(entry_type="sale", bucket="rfm_stock").aggregate(t=Sum("quantity"))["t"] or 0
+        rfm_adj = CycleTubeEntry.objects.filter(entry_type="adjustment", bucket="rfm_stock").aggregate(t=Sum("quantity"))["t"] or 0
+        tot_rfm_stock = rfm_prod - rfm_sale + rfm_adj
+        if rej_item:
+            rej_opening = 0
+            rej_sale = CycleTubeEntry.objects.filter(tube_item=rej_item, entry_type="sale", bucket="stock").aggregate(t=Sum("quantity"))["t"] or 0
+            rej_closing = rej_item.stock
+        else:
+            rej_opening = rej_sale = rej_closing = 0
 
     # Dynamic available months
     entry_dates = CycleTubeEntry.objects.dates("date", "month", order="DESC")
@@ -216,7 +274,13 @@ def dashboard(request):
             "month_production": tot_month_prod,
             "month_sale": tot_month_sale,
             "closing_stock": tot_closing_stock,
+            "rfm_opening": rfm_opening,
+            "rfm_prod": rfm_prod,
+            "rfm_sale": rfm_sale,
             "rfm_stock": tot_rfm_stock,
+            "rej_opening": rej_opening,
+            "rej_sale": rej_sale,
+            "rej_closing": rej_closing,
             "total_stock": tot_total_stock,
         },
         "items": items_data,
@@ -557,9 +621,10 @@ def monthly_report(request):
             }
         )
 
-        total_monthly_prod += prod_qty
-        total_monthly_sale += sale_qty
-        total_stock += item.stock
+        if not _is_special_tube_item(item):
+            total_monthly_prod += prod_qty
+            total_monthly_sale += sale_qty
+            total_stock += item.stock
         total_rfm_stock += item.rfm_stock
 
     return Response(
@@ -1509,3 +1574,262 @@ def update_tube_sku(request):
         })
     except CycleTubeItem.DoesNotExist:
         return Response({"error": "Cycle tube item not found."}, status=status.HTTP_404_NOT_FOUND)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CATEGORY REPORT — 4-Segment Breakdown (MLD, JT, FT, CROWN)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CATEGORY REPORT — 4-Segment Breakdown (MLD, JT, FT, CROWN)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CATEGORY REPORT — 4-Segment Breakdown (MLD, JT, FT, CROWN)
+# Production formula matches dashboard: bucket=="stock" quantity sum
+# Synced with live Tally commercial data (Invoices, Revenue, Rates, EBITDA)
+# ─────────────────────────────────────────────────────────────────────────────
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def category_report(request):
+    """
+    GET /api/cycletube/category-report/?month=YYYY-MM&cost_per_kg=135
+    Returns production split into 4 segments: MLD | JT | FT | CROWN
+    Grand totals MATCH the dashboard exactly (same bucket==stock logic).
+    Sales revenue and metrics synced from Tally.
+    """
+    import json
+    from tallysync.models import TallyInvoice, TallyItemMapping
+
+    today = datetime.date.today()
+    month_param = request.query_params.get("month", "").strip() or f"{today.year}-{today.month:02d}"
+    cost_per_kg = float(request.query_params.get("cost_per_kg", 135) or 135)
+
+    try:
+        y, m = map(int, month_param.split("-"))
+        filter_start = datetime.date(y, m, 1)
+        if m == 12:
+            filter_end = datetime.date(y + 1, 1, 1) - datetime.timedelta(days=1)
+        else:
+            filter_end = datetime.date(y, m + 1, 1) - datetime.timedelta(days=1)
+    except Exception:
+        return Response({"status": "error", "message": "Invalid month format. Use YYYY-MM."}, status=400)
+
+    # Tally mappings for tube
+    tally_map = {}
+    for mapping in TallyItemMapping.objects.filter(module='tube'):
+        tally_map[mapping.tally_item_name.strip().upper()] = mapping.item_id
+
+    # Invoices in date range
+    tally_sales_by_item = {}
+    invoices = TallyInvoice.objects.filter(voucher_date__gte=filter_start, voucher_date__lte=filter_end)
+    for inv in invoices:
+        if not inv.raw_payload:
+            continue
+        try:
+            payload = json.loads(inv.raw_payload)
+            for it in payload.get('items', []):
+                t_name = (it.get('name') or '').strip().upper()
+                if t_name in tally_map:
+                    i_id = tally_map[t_name]
+                    if i_id not in tally_sales_by_item:
+                        tally_sales_by_item[i_id] = {'qty': 0, 'amount': 0.0}
+                    tally_sales_by_item[i_id]['qty'] += float(it.get('qty') or 0)
+                    tally_sales_by_item[i_id]['amount'] += float(it.get('amount') or 0)
+        except Exception:
+            pass
+
+    def get_segment(item):
+        t = (item.type or "").strip().upper()
+        b = (item.brand or "").strip().upper()
+        if t.startswith("MLD"):
+            return "MLD"
+        if b == "FT":
+            return "FT"
+        if b == "CROWN" and t == "JT":
+            return "CROWN"
+        return "JT"
+
+    SEGMENT_TITLES = {
+        "MLD":   "MLD (Moulded)",
+        "JT":    "JT (Jointed)",
+        "FT":    "FT Brand",
+        "CROWN": "CROWN Brand",
+    }
+
+    segments = {k: {
+        "title": t,
+        "items": [],
+        "totals": {
+            "prod_total": 0, "sales_pcs": 0, "theo_wt": Decimal("0"), "sales_wt": Decimal("0"),
+            "sku_count": 0, "active_skus": 0, "cost_of_prod": 0.0,
+            "est_actual_wt": 0.0, "sales_amount": 0.0, "avg_rate": 0.0,
+            "realization_per_kg": 0.0, "ebitda": 0.0, "ebitda_pct": 0.0,
+        }
+    } for k, t in SEGMENT_TITLES.items()}
+
+    grand = {
+        "production": 0, "sales_pcs": 0, "theo_wt": Decimal("0"), "sales_wt": Decimal("0"), "active_skus": 0,
+        "sales_amount": 0.0, "avg_rate": 0.0, "realization_per_kg": 0.0,
+        "ebitda": 0.0, "ebitda_pct": 0.0, "cost_of_prod": 0.0, "est_actual_wt": 0.0,
+    }
+
+    all_items = CycleTubeItem.objects.all()
+
+    for item in all_items:
+        seg_key = get_segment(item)
+        seg     = segments[seg_key]
+
+        # Production - EXACT DASHBOARD LOGIC (bucket="stock")
+        prod_total = CycleTubeEntry.objects.filter(
+            tube_item=item, entry_type="production", bucket="stock",
+            date__gte=filter_start, date__lte=filter_end,
+        ).aggregate(t=Sum("quantity"))["t"] or 0
+
+        # Sales from ERP Entries
+        sales_pcs = CycleTubeEntry.objects.filter(
+            tube_item=item, entry_type="sale", bucket="stock",
+            date__gte=filter_start, date__lte=filter_end,
+        ).aggregate(t=Sum("quantity"))["t"] or 0
+
+        # Commercials from Tally
+        t_data = tally_sales_by_item.get(item.id, {})
+        sales_amount = float(t_data.get('amount') or 0.0)
+
+        theo_wt = Decimal(str(prod_total)) * item.weight
+        sales_wt = Decimal(str(sales_pcs)) * item.weight
+        float_sales_wt = float(sales_wt)
+
+        item_cost = float(theo_wt) * cost_per_kg
+        item_ebitda = sales_amount - item_cost
+        item_avg_rate = (sales_amount / sales_pcs) if sales_pcs > 0 else 0.0
+        item_realiz_kg = (sales_amount / float_sales_wt) if float_sales_wt > 0 else 0.0
+        item_margin = (item_ebitda / sales_amount * 100.0) if sales_amount > 0 else 0.0
+
+        is_active = item.is_active and (prod_total > 0 or sales_pcs > 0 or sales_amount > 0)
+
+        item_row = {
+            "id":          item.id,
+            "sku":         item.sku or "",
+            "name":        str(item),
+            "size":        item.size,
+            "type":        item.type,
+            "brand":       item.brand,
+            "weight_kg":   float(item.weight),
+            "unit_wt":     float(item.weight),
+            "is_active":   item.is_active,
+            "prod_total":  prod_total,
+            "sales_pcs":   sales_pcs,
+            "theo_wt":     float(round(theo_wt, 4)),
+            "sales_wt":    float(round(sales_wt, 4)),
+            "sales_amount":round(sales_amount, 2),
+            "avg_rate":    round(item_avg_rate, 2),
+            "realization_per_kg": round(item_realiz_kg, 2),
+            "cost_of_prod":round(item_cost, 2),
+            "ebitda":      round(item_ebitda, 2),
+            "ebitda_pct":  round(item_margin, 1),
+        }
+        seg["items"].append(item_row)
+
+        t = seg["totals"]
+        t["prod_total"]   += prod_total
+        t["sales_pcs"]    += sales_pcs
+        t["theo_wt"]      += theo_wt
+        t["sales_wt"]     += sales_wt
+        t["sales_amount"] += sales_amount
+        t["cost_of_prod"] += item_cost
+        t["sku_count"]    += 1
+        if is_active:
+            t["active_skus"] += 1
+
+        grand["production"]   += prod_total
+        grand["sales_pcs"]    += sales_pcs
+        grand["theo_wt"]      += theo_wt
+        grand["sales_wt"]     += sales_wt
+        grand["sales_amount"] += sales_amount
+        grand["cost_of_prod"] += item_cost
+        if is_active:
+            grand["active_skus"] += 1
+
+    # Actual gross weight from Daily Manual Entry
+    parchi_agg = CycleTubeDailyManualEntry.objects.filter(
+        date__gte=filter_start, date__lte=filter_end
+    ).aggregate(t=Sum("actual_wt_gross"))
+    factory_actual_gross_kg = float(parchi_agg["t"] or 0)
+
+    for seg_key, seg in segments.items():
+        t  = seg["totals"]
+        tw = float(t["theo_wt"])
+        sw = float(t["sales_wt"])
+        rev = t["sales_amount"]
+        cost = t["cost_of_prod"]
+        ebitda = rev - cost
+        margin = (ebitda / rev * 100.0) if rev > 0 else 0.0
+        avg_r = (rev / t["sales_pcs"]) if t["sales_pcs"] > 0 else 0.0
+        realiz = (rev / sw) if sw > 0 else 0.0
+
+        t["theo_wt"]            = round(tw, 2)
+        t["sales_wt"]           = round(sw, 2)
+        t["est_actual_wt"]      = round(tw, 2)
+        t["sales_amount"]       = round(rev, 2)
+        t["cost_of_prod"]       = round(cost, 2)
+        t["ebitda"]             = round(ebitda, 2)
+        t["ebitda_pct"]         = round(margin, 1)
+        t["avg_rate"]           = round(avg_r, 2)
+        t["realization_per_kg"] = round(realiz, 2)
+
+    grand_tw = float(grand["theo_wt"])
+    grand_sw = float(grand["sales_wt"])
+    grand_rev = grand["sales_amount"]
+    grand_c = grand["cost_of_prod"]
+    grand_ebitda = grand_rev - grand_c
+    grand_margin = (grand_ebitda / grand_rev * 100.0) if grand_rev > 0 else 0.0
+    grand_avg_r = (grand_rev / grand["sales_pcs"]) if grand["sales_pcs"] > 0 else 0.0
+    grand_realiz = (grand_rev / grand_sw) if grand_sw > 0 else 0.0
+
+    # Dynamic available months
+    entry_dates = CycleTubeEntry.objects.dates("date", "month", order="DESC")
+    month_set   = set()
+    available_months = [{"value": "all", "label": "All Time / Overall"}]
+    standard_months  = [
+        ("2026-11", "November 2026"), ("2026-10", "October 2026"),
+        ("2026-09", "September 2026"), ("2026-08", "August 2026"),
+        ("2026-07", "July 2026"), ("2026-06", "June 2026"),
+    ]
+    for val, lbl in standard_months:
+        available_months.append({"value": val, "label": lbl})
+        month_set.add(val)
+    for ed in entry_dates:
+        val = f"{ed.year}-{ed.month:02d}"
+        if val not in month_set:
+            available_months.append({"value": val, "label": ed.strftime("%B %Y")})
+            month_set.add(val)
+
+    categories_out = {}
+    for seg_key, seg in segments.items():
+        categories_out[seg_key] = {
+            "title":  seg["title"],
+            "totals": seg["totals"],
+            "items":  sorted(seg["items"], key=lambda x: x["sku"] or x["name"]),
+        }
+
+    return Response({
+        "status":                  "success",
+        "month":                   month_param,
+        "cost_per_kg":             cost_per_kg,
+        "factory_actual_gross_kg": factory_actual_gross_kg,
+        "available_months":        available_months,
+        "grand_totals": {
+            "production":          grand["production"],
+            "sales_pcs":           grand["sales_pcs"],
+            "theo_wt":             round(grand_tw, 2),
+            "sales_wt":            round(grand_sw, 2),
+            "est_actual_wt":       round(grand_tw, 2),
+            "cost_of_prod":        round(grand_c, 2),
+            "active_skus":         grand["active_skus"],
+            "sales_amount":        round(grand_rev, 2),
+            "avg_rate":            round(grand_avg_r, 2),
+            "realization_per_kg":  round(grand_realiz, 2),
+            "ebitda":              round(grand_ebitda, 2),
+            "ebitda_pct":          round(grand_margin, 1),
+        },
+        "categories": categories_out,
+    })

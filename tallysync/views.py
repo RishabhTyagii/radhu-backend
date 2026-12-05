@@ -94,11 +94,11 @@ def _reduce_stock_for_item(module, item, qty, voucher_number, voucher_date, part
 
     elif module == "tube":
         from cycletube.models import CycleTubeEntry
-        if is_c_grade:
+        if is_rfm or is_c_grade:
             bucket = "rfm_stock"
             current = item.rfm_stock
             stock_field = "rfm_stock"
-            remark = f"{base_remark} [C-Grade / Reject Stock]"
+            remark = f"{base_remark} [RFM Stock]" if is_rfm else f"{base_remark} [C-Grade / Reject Stock]"
         else:
             bucket = "stock"
             current = item.stock
