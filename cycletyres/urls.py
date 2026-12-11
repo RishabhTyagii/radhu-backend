@@ -22,5 +22,6 @@ urlpatterns = [
     path("passbook/", views.passbook_ledger, name="cycletyres_passbook"),
     path("items/update-sku/", views.update_item_sku, name="cycletyres_update_sku"),
     path("transactions/", views.passbook_ledger, name="cycletyres_transactions"),
+    path("category-report/", views.category_report, name="cycletyres_category_report"),
 ]
 

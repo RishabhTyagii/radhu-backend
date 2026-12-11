@@ -256,8 +256,17 @@ def bulk_attendance(request):
             emp_id = entry.get("employee_id")
             if not emp_id: continue
             att_status = entry.get("status", "Present")
-            wh = Decimal(str(entry.get("working_hours", 8)))
-            ot = Decimal(str(entry.get("overtime_hours", 0)))
+            wh_val = entry.get("working_hours")
+            try:
+                wh = Decimal(str(wh_val)) if wh_val not in [None, ""] else (Decimal("0") if att_status in ["Absent", "Week Off"] else Decimal("8"))
+            except Exception:
+                wh = Decimal("0") if att_status in ["Absent", "Week Off"] else Decimal("8")
+            
+            ot_val = entry.get("overtime_hours")
+            try:
+                ot = Decimal(str(ot_val)) if ot_val not in [None, ""] else Decimal("0")
+            except Exception:
+                ot = Decimal("0")
             leave_type = entry.get("leave_type", "")
             remarks = entry.get("remarks", "").strip()
             
@@ -1047,131 +1056,6 @@ def leave_balance_detail(request, pk):
         "cl_balance": lb.cl_balance,
         "el_balance": lb.el_balance,
     })
-
-
-@api_view(["GET"])
-@permission_classes([IsAuthenticated])
-def avg_production_cycle_tyre(request):
-    """Daily average production report for Cycle Tyre department.
-    
-    Query params:
-    - from_date: YYYY-MM-DD (default: 30 days ago)
-    - to_date: YYYY-MM-DD (default: today)
-    - department_id: optional, filter by specific department
-    
-    Columns per day:
-    1. Man Power: count of distinct employees who have attendance (Present/Half Day/Late) for that date
-       AND belong to the filtered department (or all production departments)
-    2. OT: sum of overtime_hours from Attendance for those employees on that date
-    3. Avg Time: (ManPower * 8 + OT) / 8
-    4. Production: sum of all_curing from CycleTyreEntry where entry_type='production' for that date
-    5. Avg Production: Production / Avg Time (if Avg Time > 0, else 0)
-    """
-    import datetime
-    from django.db.models import Sum, Count, Q
-    from cycletyres.models import CycleTyreEntry
-    
-    today = datetime.date.today()
-    from_date_str = request.query_params.get('from_date')
-    to_date_str = request.query_params.get('to_date')
-    department_id = request.query_params.get('department_id')
-    
-    if from_date_str:
-        try:
-            from_date = datetime.datetime.strptime(from_date_str, '%Y-%m-%d').date()
-        except ValueError:
-            from_date = today - datetime.timedelta(days=30)
-    else:
-        from_date = today - datetime.timedelta(days=30)
-    
-    if to_date_str:
-        try:
-            to_date = datetime.datetime.strptime(to_date_str, '%Y-%m-%d').date()
-        except ValueError:
-            to_date = today
-    else:
-        to_date = today
-    
-    # Build daily data
-    daily_data = []
-    totals = {'man_power': 0, 'ot': 0, 'avg_time': 0, 'production': 0, 'avg_production': 0, 'days_count': 0}
-    
-    current = from_date
-    while current <= to_date:
-        # Man Power: count of distinct employees present on this date
-        att_filter = Q(
-            date=current,
-            status__in=['Present', 'Half Day', 'Late']
-        )
-        if department_id:
-            att_filter &= Q(employee__department_id=department_id)
-        
-        attendance_qs = Attendance.objects.filter(att_filter)
-        man_power = attendance_qs.values('employee').distinct().count()
-        
-        # OT: sum of overtime_hours
-        ot_total = attendance_qs.aggregate(total_ot=Sum('overtime_hours'))['total_ot'] or 0
-        ot_total = float(ot_total)
-        
-        # Avg Time: (ManPower * 8 + OT) / 8
-        avg_time = round((man_power * 8 + ot_total) / 8, 2) if man_power > 0 else 0
-        
-        # Production: sum of all_curing for that date
-        production = CycleTyreEntry.objects.filter(
-            entry_type='production',
-            date=current
-        ).aggregate(total=Sum('all_curing'))['total'] or 0
-        
-        # Avg Production: production / avg_time
-        avg_prod = round(production / avg_time, 1) if avg_time > 0 else 0
-        
-        row = {
-            'date': current.strftime('%Y-%m-%d'),
-            'day': current.strftime('%a'),
-            'man_power': man_power,
-            'ot': round(ot_total, 1),
-            'avg_time': avg_time,
-            'production': production,
-            'avg_production': avg_prod,
-        }
-        daily_data.append(row)
-        
-        if man_power > 0:
-            totals['man_power'] += man_power
-            totals['ot'] += ot_total
-            totals['avg_time'] += avg_time
-            totals['production'] += production
-            totals['avg_production'] += avg_prod
-            totals['days_count'] += 1
-        
-        current += datetime.timedelta(days=1)
-    
-    # Calculate averages for the period
-    days = totals['days_count'] or 1
-    summary = {
-        'avg_man_power': round(totals['man_power'] / days, 1),
-        'total_ot': round(totals['ot'], 1),
-        'avg_avg_time': round(totals['avg_time'] / days, 2),
-        'total_production': totals['production'],
-        'avg_daily_production': round(totals['production'] / days, 1),
-        'overall_avg_production': round(totals['production'] / totals['avg_time'], 1) if totals['avg_time'] > 0 else 0,
-        'working_days': days,
-    }
-    
-    # Get departments list for filter dropdown
-    depts = list(Department.objects.all().values('id', 'name'))
-    
-    return Response({
-        'daily_data': daily_data,
-        'summary': summary,
-        'departments': depts,
-        'filters': {
-            'from_date': from_date.strftime('%Y-%m-%d'),
-            'to_date': to_date.strftime('%Y-%m-%d'),
-            'department_id': department_id,
-        }
-    })
-
 
 
 # ==============================================================================

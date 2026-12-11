@@ -14,4 +14,5 @@ urlpatterns = [
     path("export-production-sheet/", views.export_production_sheet, name="cycletube-export-production-sheet"),
     path("items/update-sku/", views.update_tube_sku, name="cycletube_update_sku"),
     path("transactions/", views.transactions_ledger, name="cycletube_transactions"),
+    path("category-report/", views.category_report, name="cycletube_category_report"),
 ]
