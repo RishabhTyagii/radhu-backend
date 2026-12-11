@@ -1420,294 +1420,779 @@ def bulk_shift_entry(request):
 
 
 
-@api_view(["GET"])
-
-@permission_classes([AllowAny])
-
-def current_stock_view(request):
-
-    """GET: current stock (latest closing) for all materials, grouped with valuation."""
-
-    groups = MaterialGroup.objects.prefetch_related("materials").all()
-
-    result = []
-
-    total_val = 0.0
-
-
-
-    for group in groups:
-
-        items = []
-
-        group_val = 0.0
-
-        for material in group.materials.all():
-
-            last = StockEntry.objects.filter(material=material).order_by("-date", "-id").first()
-
-            closing = float(last.closing) if last else 0.0
-
-            last_date = str(last.date) if last else None
-
-            is_low = closing <= float(material.minimum_stock) and float(material.minimum_stock) > 0
-
-            
-
-            rate = float(last.rate_per_unit) if last and last.rate_per_unit > 0 else float(material.standard_rate or 0)
-
-            item_val = max(0.0, closing * rate)
-
-            group_val += item_val
-
-
-
-            items.append({
-
-                "material_id": material.id,
-
-                "material_name": material.name,
-
-                "unit": material.unit,
-
-                "minimum_stock": float(material.minimum_stock),
-
-                "standard_rate": float(material.standard_rate or 0),
-
-                "effective_rate": rate,
-
-                "valuation": round(item_val, 2),
-
-                "closing_stock": closing,
-
-                "last_entry_date": last_date,
-
-                "is_low": is_low,
-
-            })
-
-        total_val += group_val
-
-        result.append({
-
-            "group_id": group.id,
-
-            "group_name": group.name,
-
-            "group_valuation": round(group_val, 2),
-
-            "materials": items,
-
-        })
-
-    return Response({
-
-        "groups": result,
-
-        "total_valuation": round(total_val, 2),
-
-    })
-
-
-
-
-
-@api_view(["GET"])
-
-@permission_classes([AllowAny])
-
-def stock_forecast_view(request):
-
-    """
-
-    Predictive Run-Out & Days of Inventory Analytics based on 30-day consumption velocity.
-
-    """
-
-    import datetime as dt
-
-    today = dt.date.today()
-
-    thirty_days_ago = today - dt.timedelta(days=30)
-
-
-
-    materials = Material.objects.select_related("group").all()
-
-    forecast_list = []
-
-    total_inventory_val = 0.0
-
-    critical_count = 0
-
-    low_count = 0
-
-
-
-    for mat in materials:
-
-        last = StockEntry.objects.filter(material=mat).order_by("-date", "-id").first()
-
-        closing = float(last.closing) if last else 0.0
-
-        
-
-        used_30d = StockEntry.objects.filter(
-
-            material=mat,
-
-            date__gte=thirty_days_ago,
-
-            date__lte=today
-
-        ).aggregate(total=Sum("used_quantity"))["total"] or 0
-
-        used_30d = float(used_30d)
-
-
-
-        daily_velocity = round(used_30d / 30.0, 2)
-
-        min_stock = float(mat.minimum_stock or 0)
-
-        rate = float(last.rate_per_unit) if last and last.rate_per_unit > 0 else float(mat.standard_rate or 0)
-
-        item_val = max(0.0, closing * rate)
-
-        total_inventory_val += item_val
-
-
-
-        if daily_velocity > 0:
-
-            days_left = round(closing / daily_velocity, 1)
-
-            run_out = (today + dt.timedelta(days=int(days_left))).strftime("%d %b %Y") if days_left < 365 else "365+ days"
-
-        else:
-
-            days_left = 999.0 if closing > 0 else 0.0
-
-            run_out = "No Recent Usage" if closing > 0 else "Out of Stock"
-
-
-
-        if closing <= 0:
-
-            status_label = "OUT OF STOCK"
-
-            status_color = "#dc2626"
-
-            critical_count += 1
-
-            rec_reorder = max(int(min_stock * 2), 500)
-
-        elif days_left <= 7 or (min_stock > 0 and closing <= min_stock):
-
-            status_label = "CRITICAL"
-
-            status_color = "#dc2626"
-
-            critical_count += 1
-
-            rec_reorder = max(0, int(round((daily_velocity * 30) - closing)))
-
-        elif days_left <= 15:
-
-            status_label = "LOW BUFFER"
-
-            status_color = "#d97706"
-
-            low_count += 1
-
-            rec_reorder = max(0, int(round((daily_velocity * 20) - closing)))
-
-        elif days_left > 90 and closing > 100:
-
-            status_label = "OVERSTOCKED"
-
-            status_color = "#2563eb"
-
-            rec_reorder = 0
-
-        else:
-
-            status_label = "HEALTHY"
-
-            status_color = "#16a34a"
-
-            rec_reorder = 0
-
-
-
-        forecast_list.append({
-
-            "material_id": mat.id,
-
-            "material_name": mat.name,
-
-            "group_name": mat.group.name,
-
-            "unit": mat.unit,
-
-            "closing_stock": closing,
-
-            "minimum_stock": min_stock,
-
-            "daily_velocity": daily_velocity,
-
-            "consumption_30d": used_30d,
-
-            "days_left": days_left if days_left != 999.0 else None,
-
-            "run_out_date": run_out,
-
-            "status": status_label,
-
-            "status_color": status_color,
-
-            "recommended_reorder": rec_reorder,
-
-            "effective_rate": rate,
-
-            "valuation": round(item_val, 2),
-
-        })
-
-
-
-    forecast_list.sort(key=lambda x: (
-
-        0 if x["status"] in ["OUT OF STOCK", "CRITICAL"] else 1 if x["status"] == "LOW BUFFER" else 2,
-
-        x["days_left"] if x["days_left"] is not None else 9999
-
-    ))
-
-
-
-    return Response({
-
-        "forecast": forecast_list,
-
-        "kpis": {
-
-            "total_inventory_value": round(total_inventory_val, 2),
-
-            "critical_count": critical_count,
-
-            "low_count": low_count,
-
-            "total_materials": len(materials),
-
-        }
-
-    })
-
-
-
-
-
+def _build_latest_entry_maps():
+    """Single-pass fetch of latest StockEntry and latest costed StockEntry per material."""
+    from .models import StockEntry
+    latest_by_mat = {}
+    latest_cost_by_mat = {}
+    for row in (
+        StockEntry.objects.values(
+            "material_id", "date", "closing", "rate_per_unit", "id"
+        ).order_by("material_id", "-date", "-id")
+    ):
+        mid = row["material_id"]
+        if mid not in latest_by_mat:
+            latest_by_mat[mid] = row
+        if mid not in latest_cost_by_mat and float(row["rate_per_unit"] or 0) > 0:
+            latest_cost_by_mat[mid] = float(row["rate_per_unit"])
+    return latest_by_mat, latest_cost_by_mat
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def current_stock_view(request):
+    """GET: current stock (latest closing) for all materials, grouped with latest costed valuation."""
+    from .models import MaterialGroup
+
+    groups = MaterialGroup.objects.prefetch_related("materials").all()
+    latest_by_mat, latest_cost_by_mat = _build_latest_entry_maps()
+
+    result = []
+    total_val = 0.0
+
+    for group in groups:
+        items = []
+        group_val = 0.0
+        for material in group.materials.all():
+            last = latest_by_mat.get(material.id)
+            closing = float(last["closing"]) if last else 0.0
+            last_date = str(last["date"]) if last else None
+            is_low = closing <= float(material.minimum_stock) and float(material.minimum_stock) > 0
+
+            last_rate = float(last["rate_per_unit"] or 0) if last else 0.0
+            rate = (
+                last_rate
+                if last_rate > 0
+                else latest_cost_by_mat.get(material.id, float(material.standard_rate or 0))
+            )
+            item_val = max(0.0, closing * rate)
+            group_val += item_val
+
+            items.append({
+                "material_id": material.id,
+                "material_name": material.name,
+                "unit": material.unit,
+                "minimum_stock": float(material.minimum_stock),
+                "standard_rate": float(material.standard_rate or 0),
+                "effective_rate": round(rate, 2),
+                "valuation": round(item_val, 2),
+                "closing_stock": closing,
+                "last_entry_date": last_date,
+                "is_low": is_low,
+            })
+
+        total_val += group_val
+        result.append({
+            "group_id": group.id,
+            "group_name": group.name,
+            "group_valuation": round(group_val, 2),
+            "materials": items,
+        })
+
+    return Response({
+        "groups": result,
+        "total_valuation": round(total_val, 2),
+    })
+
+
+_GROUP_LEAD_TIMES = {
+    "Rubbers": 7,
+    "Chemical & Carbon": 7,
+    "Processing Oils": 6,
+    "Fillers": 5,
+    "Other Main": 10,
+    "Tube Valve": 10,
+    "Boiler": 7,
+    "Engineering": 7,
+    "Miscellaneous": 7,
+}
+_COMPOUNDING_MASS_GROUPS = {"Rubbers", "Chemical & Carbon", "Fillers", "Processing Oils"}
+
+
+def _round_reorder_qty(qty, unit):
+    import math
+    if qty <= 0:
+        return 0
+    u = (unit or "").strip().lower()
+    if u in ("kg", "kgs", "ltr", "ltrs", "liter", "liters"):
+        if qty >= 100:
+            return int(math.ceil(qty / 10.0) * 10)
+        return int(math.ceil(qty / 5.0) * 5)
+    return max(1, int(math.ceil(qty)))
+
+
+def _compute_intelligent_forecast():
+    """
+    Adaptive multi-horizon raw-material forecasting & risk intelligence engine:
+    - Anchors burn windows to the latest full factory daily-sheet date (avoids partial-day zero bias).
+    - Blends 7d / 14d / 30d / 60d / 90d consumption with surge/EWMA weighting.
+    - Detects episodic batch-draw items (low active days, large batch draws) vs continuous lines.
+    - Distinguishes true active shortages from Negative Ledger anomalies (unentered GRNs) and
+      Dormant/Zero-Demand items (0 usage in 90 days) so dead spares never trigger stoppage alarms.
+    - Computes statistical 95% service-level Dynamic Safety Stock (Z * sigma * sqrt(LT) + mu * LT)
+      and true compounding Kg/day + Ltr/day factory burn rates.
+    """
+    import datetime as dt
+    import math
+    from collections import defaultdict
+    from django.db.models import Count, Max, Sum
+    from .models import Material, StockEntry
+
+    today = dt.date.today()
+    date_stats = list(
+        StockEntry.objects.filter(date__lte=today)
+        .values("date")
+        .annotate(c=Count("id"), total_used=Sum("used_quantity"))
+        .order_by("-date")[:120]
+    )
+
+    full_sheet_row = next((r for r in date_stats if r["c"] >= 20), None)
+    latest_overall_row = date_stats[0] if date_stats else None
+    anchor_date = (
+        full_sheet_row["date"]
+        if full_sheet_row
+        else (latest_overall_row["date"] if latest_overall_row else today)
+    )
+    latest_entry_date = latest_overall_row["date"] if latest_overall_row else anchor_date
+    data_lag_days = max(0, (today - anchor_date).days)
+
+    w7_start = anchor_date - dt.timedelta(days=6)
+    w14_start = anchor_date - dt.timedelta(days=13)
+    w30_start = anchor_date - dt.timedelta(days=29)
+    w60_start = anchor_date - dt.timedelta(days=59)
+    w90_start = anchor_date - dt.timedelta(days=89)
+
+    factory_op_dates_30d = sorted({
+        r["date"]
+        for r in date_stats
+        if w30_start <= r["date"] <= anchor_date and float(r["total_used"] or 0) > 0
+    })
+    n_factory_op_30d = max(1, len(factory_op_dates_30d))
+
+    # Bulk fetch metadata & 90-day ledger in 4 constant-count queries
+    materials = list(Material.objects.select_related("group").order_by("group__name", "name"))
+    latest_by_mat, latest_cost_by_mat = _build_latest_entry_maps()
+
+    last_used_map = dict(
+        StockEntry.objects.filter(used_quantity__gt=0)
+        .values("material_id")
+        .annotate(d=Max("date"))
+        .values_list("material_id", "d")
+    )
+    last_inward_map = dict(
+        StockEntry.objects.filter(received_quantity__gt=0)
+        .values("material_id")
+        .annotate(d=Max("date"))
+        .values_list("material_id", "d")
+    )
+
+    daily_used_by_mat = defaultdict(lambda: defaultdict(float))
+    daily_recv_by_mat = defaultdict(lambda: defaultdict(float))
+    for row in StockEntry.objects.filter(date__gte=w90_start, date__lte=today).values(
+        "material_id", "date", "used_quantity", "received_quantity"
+    ):
+        mid = row["material_id"]
+        d = row["date"]
+        u = float(row["used_quantity"] or 0)
+        r = float(row["received_quantity"] or 0)
+        if u > 0:
+            daily_used_by_mat[mid][d] += u
+        if r > 0:
+            daily_recv_by_mat[mid][d] += r
+
+    forecast_list = []
+    total_inventory_val = 0.0
+    total_daily_burn_kg = 0.0
+    total_daily_burn_ltr = 0.0
+    estimated_urgent_po_cost = 0.0
+
+    critical_count = 0
+    low_count = 0
+    healthy_count = 0
+    overstocked_count = 0
+    dormant_count = 0
+    anomaly_count = 0
+
+    for mat in materials:
+        mid = mat.id
+        group_name = mat.group.name
+        unit = mat.unit or "Kg"
+        per_bag = float(mat.per_bag or 0)
+        min_stock = float(mat.minimum_stock or 0)
+
+        last = latest_by_mat.get(mid)
+        closing = float(last["closing"]) if last else 0.0
+        last_entry_d = last["date"] if last else None
+        last_rate = float(last["rate_per_unit"] or 0) if last else 0.0
+        rate = (
+            last_rate
+            if last_rate > 0
+            else latest_cost_by_mat.get(mid, float(mat.standard_rate or 0))
+        )
+        item_val = max(0.0, closing * rate)
+        total_inventory_val += item_val
+
+        used_days = daily_used_by_mat[mid]
+        recv_days = daily_recv_by_mat[mid]
+
+        # Post-anchor usage is added ONLY if logged so unentered post-anchor days never dilute velocity
+        post_used = sum(v for d, v in used_days.items() if anchor_date < d <= today)
+        u7 = sum(v for d, v in used_days.items() if w7_start <= d <= anchor_date) + post_used
+        u14 = sum(v for d, v in used_days.items() if w14_start <= d <= anchor_date) + post_used
+        u30 = sum(v for d, v in used_days.items() if w30_start <= d <= anchor_date) + post_used
+        u60 = sum(v for d, v in used_days.items() if w60_start <= d <= anchor_date) + post_used
+        u90 = sum(v for d, v in used_days.items() if w90_start <= d <= anchor_date) + post_used
+        r30 = sum(v for d, v in recv_days.items() if w30_start <= d <= today)
+
+        active_dates_30 = [d for d, v in used_days.items() if w30_start <= d <= anchor_date and v > 0]
+        active_dates_60 = [d for d, v in used_days.items() if w60_start <= d <= anchor_date and v > 0]
+        active_days_30d = len(active_dates_30)
+        active_days_60d = len(active_dates_60)
+        max_single_day_30d = max((used_days[d] for d in active_dates_30), default=0.0)
+
+        last_used_date = last_used_map.get(mid)
+        last_inward_date = last_inward_map.get(mid)
+        days_since_last_used = (anchor_date - last_used_date).days if last_used_date else None
+
+        # Multi-horizon calendar velocities
+        post_span = max(0, (today - anchor_date).days) if post_used > 0 else 0
+        vel_7d = u7 / (7.0 + post_span)
+        vel_14d = u14 / (14.0 + post_span)
+        vel_30d = u30 / (30.0 + post_span)
+        vel_60d = u60 / (60.0 + post_span)
+        vel_90d = u90 / (90.0 + post_span)
+
+        # Daily volatility over trailing 30 calendar days anchored at anchor_date
+        cal_series_30 = [used_days.get(w30_start + dt.timedelta(days=i), 0.0) for i in range(30)]
+        mean_30 = sum(cal_series_30) / 30.0
+        var_30 = sum((x - mean_30) ** 2 for x in cal_series_30) / 29.0
+        sigma_daily = math.sqrt(var_30)
+        cv = (sigma_daily / mean_30) if mean_30 > 0 else 0.0
+
+        active_day_burn = (
+            (u30 / active_days_30d)
+            if active_days_30d > 0
+            else ((u60 / active_days_60d) if active_days_60d > 0 else 0.0)
+        )
+        avg_batch_size = (
+            (u60 / active_days_60d)
+            if active_days_60d > 0
+            else ((u90 / max(1, len([d for d in used_days if used_days[d] > 0]))) if u90 > 0 else 0.0)
+        )
+
+        # Demand pattern classification
+        if u90 <= 0 and r30 <= 0 and min_stock <= 0:
+            demand_pattern = "DORMANT"
+        elif active_days_30d >= 12:
+            demand_pattern = "CONTINUOUS"
+        elif active_days_30d >= 4:
+            demand_pattern = "INTERMITTENT"
+        elif u30 > 0:
+            demand_pattern = "BATCH"
+        else:
+            demand_pattern = "OCCASIONAL"
+
+        # Adaptive EWMA velocity
+        trend_pct = 0.0
+        if vel_30d > 0:
+            trend_pct = round(((vel_7d - vel_30d) / vel_30d) * 100.0, 1)
+
+        if demand_pattern == "DORMANT":
+            forecast_vel = 0.0
+            trend = "DORMANT"
+        elif u30 <= 0:
+            # Used in 31-90d window only
+            forecast_vel = max(vel_60d, vel_90d)
+            trend = "OCCASIONAL"
+        elif demand_pattern == "BATCH":
+            # Batch-drawn items should never drop to zero velocity in quiet weeks,
+            # nor underestimate sudden 7d draws
+            ewma = 0.45 * vel_7d + 0.30 * vel_14d + 0.25 * vel_30d
+            baseline = 0.55 * vel_30d + 0.45 * max(vel_60d, vel_30d)
+            forecast_vel = max(ewma, baseline)
+            trend = "ACCELERATING" if (vel_7d > vel_30d * 1.25 and u7 > 0) else "BATCH"
+        else:
+            if vel_7d > vel_30d * 1.30 and u7 > 0:
+                forecast_vel = 0.58 * vel_7d + 0.27 * vel_14d + 0.15 * vel_30d
+                trend = "ACCELERATING"
+            elif vel_7d < vel_30d * 0.65 and active_days_30d >= 8:
+                forecast_vel = 0.40 * vel_7d + 0.35 * vel_14d + 0.25 * vel_30d
+                trend = "DECELERATING"
+            else:
+                forecast_vel = 0.45 * vel_7d + 0.30 * vel_14d + 0.25 * vel_30d
+                trend = "STEADY"
+
+        forecast_vel = round(forecast_vel, 2)
+
+        # Confidence level based on observation density
+        if active_days_60d >= 18:
+            confidence = "HIGH"
+        elif active_days_60d >= 6:
+            confidence = "MEDIUM"
+        elif u90 > 0:
+            confidence = "LOW"
+        else:
+            confidence = "NONE"
+
+        # Unit conversion for Factory Kg / Ltr Burn Rate
+        u_low = unit.strip().lower()
+        closing_kg = 0.0
+        daily_burn_kg = 0.0
+        if u_low in ("kg", "kgs"):
+            closing_kg = closing
+            daily_burn_kg = forecast_vel
+            total_daily_burn_kg += max(0.0, forecast_vel)
+        elif u_low in ("ltr", "ltrs", "liter", "liters"):
+            total_daily_burn_ltr += max(0.0, forecast_vel)
+        elif u_low in ("bag", "bags") and per_bag > 0 and group_name in _COMPOUNDING_MASS_GROUPS:
+            closing_kg = closing * per_bag
+            daily_burn_kg = forecast_vel * per_bag
+            total_daily_burn_kg += max(0.0, daily_burn_kg)
+
+        # Statistical Lead-Time Safety Stock (95% service level)
+        lead_days = _GROUP_LEAD_TIMES.get(group_name, 7)
+        if forecast_vel > 0:
+            stat_safety = (forecast_vel * lead_days) + (1.65 * sigma_daily * math.sqrt(lead_days))
+            if demand_pattern == "BATCH" and avg_batch_size > 0:
+                stat_safety = max(stat_safety, avg_batch_size * 1.25)
+            dynamic_safety_stock = round(max(min_stock, stat_safety), 1)
+        else:
+            dynamic_safety_stock = round(min_stock, 1)
+
+        batches_remaining = (
+            round(closing / avg_batch_size, 1)
+            if avg_batch_size > 0 and closing > 0 and demand_pattern in ("BATCH", "INTERMITTENT")
+            else None
+        )
+
+        # Calendar & active operating days remaining
+        is_negative_anomaly = closing < 0
+        if is_negative_anomaly:
+            days_left = 0.0
+            op_days_left = 0.0
+            run_out_date = "Ledger Negative (Audit)"
+        elif forecast_vel > 0:
+            days_left = round(closing / forecast_vel, 1)
+            op_days_left = round(closing / active_day_burn, 1) if active_day_burn > 0 else days_left
+            if days_left <= 365:
+                run_out_date = (today + dt.timedelta(days=max(0, int(round(days_left))))).strftime("%d %b %Y")
+            else:
+                run_out_date = "365+ days"
+        else:
+            days_left = None
+            op_days_left = None
+            run_out_date = "No Demand (90d)" if closing > 0 else "Dormant (0 Stock)"
+
+        # Smart Status Classification, Risk Score (0-100), Reorder Recommendation & Reason
+        has_recent_30 = u30 > 0
+        has_demand_90 = (u90 > 0) or (min_stock > 0)
+        rec_reorder = 0
+        risk_score = 0
+
+        if is_negative_anomaly:
+            anomaly_count += 1
+            critical_count += 1
+            status_label = "NEGATIVE STOCK"
+            status_color = "#b91c1c"
+            risk_score = 98 if has_recent_30 else 72
+            target_cover = max(dynamic_safety_stock * 1.8, forecast_vel * 25, avg_batch_size * 2)
+            rec_reorder = _round_reorder_qty(target_cover, unit) if has_demand_90 else 0
+            risk_reason = (
+                f"Negative ledger ({closing:.1f} {unit}) with {active_days_30d} active usage days "
+                f"({u30:.1f} {unit} used vs {r30:.1f} {unit} GRN in 30d). Verify unposted purchase bills & replenish."
+            )
+        elif not has_demand_90 and closing >= 0:
+            dormant_count += 1
+            status_label = "DORMANT"
+            status_color = "#64748b"
+            trend = "DORMANT"
+            risk_score = 0
+            rec_reorder = 0
+            if last_used_date:
+                risk_reason = f"Zero consumption in last 90 days (last used {last_used_date.strftime('%d %b %Y')}). Excluded from stoppage risk."
+            else:
+                risk_reason = "No consumption history on record. Dormant / spare catalog item."
+        elif closing == 0:
+            critical_count += 1
+            status_label = "OUT OF STOCK"
+            status_color = "#dc2626"
+            risk_score = 100 if has_recent_30 else 68
+            target_cover = max(dynamic_safety_stock * 1.8, forecast_vel * 25, avg_batch_size * 2, min_stock * 1.5)
+            rec_reorder = _round_reorder_qty(target_cover, unit)
+            if has_recent_30:
+                risk_reason = (
+                    f"Stock exhausted (0 {unit} left) on active line: {u30:.1f} {unit} used in 30d "
+                    f"({u7:.1f} {unit} in last 7d, avg {forecast_vel:.2f} {unit}/d)."
+                )
+            else:
+                risk_reason = (
+                    f"Zero stock with historical demand (last used {last_used_date.strftime('%d %b %Y') if last_used_date else 'earlier'}; "
+                    f"{u90:.1f} {unit} in 90d)."
+                )
+        else:
+            # Active/occasional material with positive stock
+            low_batch_crit = (batches_remaining is not None and batches_remaining < 1.5 and has_recent_30)
+            low_batch_warn = (batches_remaining is not None and batches_remaining < 3.0 and has_recent_30)
+            below_manual_min = (min_stock > 0 and closing <= min_stock and has_recent_30)
+            below_half_safety = (dynamic_safety_stock > 0 and closing <= dynamic_safety_stock * 0.55 and has_recent_30)
+            below_safety = (dynamic_safety_stock > 0 and closing <= dynamic_safety_stock and has_recent_30)
+
+            d_eff = days_left if days_left is not None else 999.0
+
+            if d_eff <= 7.0 or low_batch_crit or below_manual_min or below_half_safety:
+                critical_count += 1
+                status_label = "CRITICAL"
+                status_color = "#dc2626"
+                risk_score = min(97, int(92 - min(d_eff, 10.0) * 2.5 + (6 if trend == "ACCELERATING" else 0)))
+                target_cover = max(dynamic_safety_stock * 1.8, forecast_vel * 28, avg_batch_size * 3, min_stock * 1.5)
+                rec_reorder = _round_reorder_qty(max(0.0, target_cover - closing), unit)
+                parts = [f"~{d_eff:.1f}d cal cover ({op_days_left:.1f} op days)"]
+                if batches_remaining is not None:
+                    parts.append(f"~{batches_remaining:.1f} batches left (avg {avg_batch_size:.1f} {unit}/run)")
+                if trend == "ACCELERATING":
+                    parts.append(f"7d burn surged +{trend_pct:.0f}%")
+                if below_manual_min:
+                    parts.append(f"below min limit {min_stock:.0f}")
+                risk_reason = f"Immediate procurement needed: {', '.join(parts)}."
+            elif d_eff <= 15.0 or low_batch_warn or below_safety:
+                low_count += 1
+                status_label = "LOW BUFFER"
+                status_color = "#d97706"
+                risk_score = min(74, max(45, int(74 - min(d_eff, 20.0) * 1.3 + (5 if trend == "ACCELERATING" else 0))))
+                target_cover = max(dynamic_safety_stock * 1.6, forecast_vel * 25, avg_batch_size * 3, min_stock * 1.4)
+                rec_reorder = _round_reorder_qty(max(0.0, target_cover - closing), unit)
+                if demand_pattern == "BATCH":
+                    risk_reason = (
+                        f"Batch buffer tightening: {closing:.1f} {unit} covers ~{batches_remaining:.1f} mixing batches "
+                        f"(~{d_eff:.1f}d @ {forecast_vel:.2f}/d; 7d draw {u7:.1f} {unit}). Schedule PO within lead time ({lead_days}d)."
+                    )
+                else:
+                    risk_reason = (
+                        f"Approaching safety threshold ({dynamic_safety_stock:.1f} {unit}): ~{d_eff:.1f}d cover "
+                        f"at {forecast_vel:.2f} {unit}/d ({active_days_30d} active days, LT {lead_days}d)."
+                    )
+            elif d_eff > 90.0 and closing > max(dynamic_safety_stock * 3.0, 20.0):
+                overstocked_count += 1
+                status_label = "OVERSTOCKED"
+                status_color = "#2563eb"
+                risk_score = 12
+                rec_reorder = 0
+                if not has_recent_30:
+                    risk_reason = (
+                        f"Slow/occasional item ({u30:.1f} {unit} in 30d, {u90:.1f} in 90d): "
+                        f"holding {closing:.1f} {unit} (>90d supply). Hold new purchases."
+                    )
+                else:
+                    risk_reason = (
+                        f"Excess stock: ~{int(d_eff)}d supply on floor vs {forecast_vel:.2f} {unit}/d burn. "
+                        f"Pause reorders to free working capital."
+                    )
+            else:
+                healthy_count += 1
+                status_label = "HEALTHY"
+                status_color = "#16a34a"
+                risk_score = max(15, min(42, int(45 - min(d_eff, 60.0) * 0.45)))
+                rec_reorder = 0
+                if not has_recent_30:
+                    risk_reason = (
+                        f"Healthy occasional reserve: {closing:.1f} {unit} on hand ({u90:.1f} used in 90d, "
+                        f"last draw {last_used_date.strftime('%d %b') if last_used_date else 'N/A'})."
+                    )
+                else:
+                    risk_reason = (
+                        f"Balanced supply (~{d_eff:.1f}d cover, ~{op_days_left:.1f} op days) vs {dynamic_safety_stock:.1f} {unit} safety floor; "
+                        f"trend {trend.lower()} ({trend_pct:+.0f}% 7d vs 30d)."
+                    )
+
+        po_cost = round(rec_reorder * rate, 2) if (rec_reorder > 0 and rate > 0) else 0.0
+        if status_label in ("OUT OF STOCK", "CRITICAL", "LOW BUFFER", "NEGATIVE STOCK"):
+            estimated_urgent_po_cost += po_cost
+
+        forecast_list.append({
+            "material_id": mid,
+            "material_name": mat.name,
+            "group_name": group_name,
+            "unit": unit,
+            "per_bag": per_bag,
+            "closing_stock": round(closing, 2),
+            "closing_kg": round(closing_kg, 1) if closing_kg else None,
+            "minimum_stock": round(min_stock, 2),
+            "dynamic_safety_stock": dynamic_safety_stock,
+            "lead_time_days": lead_days,
+            "daily_velocity": forecast_vel,
+            "daily_burn_kg": round(daily_burn_kg, 1) if daily_burn_kg else None,
+            "velocity_7d": round(vel_7d, 2),
+            "velocity_14d": round(vel_14d, 2),
+            "velocity_30d": round(vel_30d, 2),
+            "velocity_60d": round(vel_60d, 2),
+            "active_day_burn": round(active_day_burn, 2),
+            "max_single_day_30d": round(max_single_day_30d, 2),
+            "sigma_daily": round(sigma_daily, 2),
+            "cv": round(cv, 2),
+            "confidence": confidence,
+            "trend": trend,
+            "trend_pct": trend_pct,
+            "demand_pattern": demand_pattern,
+            "avg_batch_size": round(avg_batch_size, 1) if avg_batch_size else None,
+            "batches_remaining": batches_remaining,
+            "consumption_7d": round(u7, 2),
+            "consumption_30d": round(u30, 2),
+            "consumption_60d": round(u60, 2),
+            "consumption_90d": round(u90, 2),
+            "received_30d": round(r30, 2),
+            "active_days_30d": active_days_30d,
+            "total_op_days_30d": n_factory_op_30d,
+            "days_left": days_left,
+            "op_days_left": op_days_left,
+            "run_out_date": run_out_date,
+            "last_used_date": str(last_used_date) if last_used_date else None,
+            "last_inward_date": str(last_inward_date) if last_inward_date else None,
+            "last_entry_date": str(last_entry_d) if last_entry_d else None,
+            "days_since_last_used": days_since_last_used,
+            "is_negative_anomaly": is_negative_anomaly,
+            "status": status_label,
+            "status_color": status_color,
+            "risk_score": risk_score,
+            "risk_reason": risk_reason,
+            "recommended_reorder": rec_reorder,
+            "recommended_po_cost": po_cost,
+            "effective_rate": round(rate, 2),
+            "valuation": round(item_val, 2),
+        })
+
+    status_rank = {
+        "OUT OF STOCK": 0,
+        "NEGATIVE STOCK": 1,
+        "CRITICAL": 2,
+        "LOW BUFFER": 3,
+        "HEALTHY": 4,
+        "OVERSTOCKED": 5,
+        "DORMANT": 6,
+    }
+    forecast_list.sort(
+        key=lambda x: (
+            status_rank.get(x["status"], 9),
+            -x["risk_score"],
+            x["days_left"] if x["days_left"] is not None else 9999,
+            x["material_name"],
+        )
+    )
+
+    # Executive AI Digest built from real signals
+    urgent_actions = [
+        {
+            "material_name": x["material_name"],
+            "status": x["status"],
+            "days_left": x["days_left"],
+            "recommended_reorder": x["recommended_reorder"],
+            "unit": x["unit"],
+            "reason": x["risk_reason"],
+        }
+        for x in forecast_list
+        if x["status"] in ("OUT OF STOCK", "CRITICAL")
+    ][:6]
+
+    anomaly_alerts = [
+        f"{x['material_name']}: closing {x['closing_stock']} {x['unit']} ({x['consumption_30d']} used vs {x['received_30d']} GRN in 30d)"
+        for x in forecast_list
+        if x["is_negative_anomaly"]
+    ]
+
+    accelerating_watch = [
+        {
+            "material_name": x["material_name"],
+            "unit": x["unit"],
+            "trend_pct": x["trend_pct"],
+            "velocity_7d": x["velocity_7d"],
+            "velocity_30d": x["velocity_30d"],
+            "days_left": x["days_left"],
+        }
+        for x in sorted(
+            [i for i in forecast_list if i["trend"] == "ACCELERATING" and i["consumption_7d"] > 0],
+            key=lambda z: -z["trend_pct"],
+        )[:5]
+    ]
+
+    headlines = []
+    if critical_count > 0:
+        top_names = ", ".join(
+            [x["material_name"] for x in forecast_list if x["status"] in ("OUT OF STOCK", "CRITICAL", "NEGATIVE STOCK")][:3]
+        )
+        headlines.append(f"{critical_count} active critical risks detected (top priority: {top_names}).")
+    else:
+        headlines.append("No active critical material shortages in the next 7 days.")
+    if anomaly_alerts:
+        headlines.append(f"{len(anomaly_alerts)} negative stock ledger anomaly item(s) need GRN/inward verification.")
+    if data_lag_days > 0:
+        headlines.append(f"Daily burn telemetry anchored to full sheet on {anchor_date.strftime('%d %b %Y')} ({data_lag_days}d sheet lag handled cleanly; {n_factory_op_30d} active factory days in 30d).")
+    else:
+        headlines.append(f"Daily burn telemetry live as of {anchor_date.strftime('%d %b %Y')} ({n_factory_op_30d} active factory days in 30d).")
+    if dormant_count > 0:
+        headlines.append(f"{dormant_count} zero-demand/dormant items isolated so they no longer trigger false Critical alerts.")
+
+    return {
+        "forecast": forecast_list,
+        "kpis": {
+            "total_inventory_value": round(total_inventory_val, 2),
+            "critical_count": critical_count,
+            "low_count": low_count,
+            "healthy_count": healthy_count,
+            "overstocked_count": overstocked_count,
+            "dormant_count": dormant_count,
+            "anomaly_count": anomaly_count,
+            "total_materials": len(materials),
+            "anchor_date": str(anchor_date),
+            "latest_entry_date": str(latest_entry_date),
+            "data_lag_days": data_lag_days,
+            "factory_op_days_30d": n_factory_op_30d,
+            "total_daily_burn_kg": round(total_daily_burn_kg, 1),
+            "total_daily_burn_ltr": round(total_daily_burn_ltr, 1),
+            "estimated_urgent_po_cost": round(estimated_urgent_po_cost, 2),
+            "ai_summary": {
+                "headlines": headlines,
+                "urgent_actions": urgent_actions,
+                "anomaly_alerts": anomaly_alerts,
+                "accelerating_watch": accelerating_watch,
+            },
+        },
+    }
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def stock_forecast_view(request):
+    """GET: Adaptive multi-horizon burn velocity, statistical safety buffer, and risk analytics."""
+    return Response(_compute_intelligent_forecast())
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def stock_forecast_ai_brief_view(request):
+    """POST: Gemini-powered Procurement & Stoppage Strategist brief grounded in live forecast telemetry."""
+    import json
+    data = _compute_intelligent_forecast()
+    kpis = data["kpis"]
+    items = data["forecast"]
+
+    question = (request.data.get("question") or "").strip() if hasattr(request, "data") else ""
+    focus = (request.data.get("focus") or "ALL").strip().upper() if hasattr(request, "data") else "ALL"
+
+    # Compress only relevant active/watch/overstocked items to keep prompt fast & sharp
+    risk_items = [
+        {
+            "name": x["material_name"],
+            "group": x["group_name"],
+            "unit": x["unit"],
+            "status": x["status"],
+            "closing": x["closing_stock"],
+            "vel_7d": x["velocity_7d"],
+            "vel_30d": x["velocity_30d"],
+            "ewma_vel": x["daily_velocity"],
+            "active_days_30d": x["active_days_30d"],
+            "days_left": x["days_left"],
+            "op_days_left": x["op_days_left"],
+            "safety_buf": x["dynamic_safety_stock"],
+            "batches_left": x["batches_remaining"],
+            "trend": f"{x['trend']} ({x['trend_pct']:+.0f}%)",
+            "rec_po": f"{x['recommended_reorder']} {x['unit']}",
+            "po_cost": x["recommended_po_cost"],
+            "note": x["risk_reason"],
+        }
+        for x in items
+        if x["status"] != "DORMANT"
+    ]
+    if focus == "CRITICAL":
+        selected = [i for i in risk_items if i["status"] in ("OUT OF STOCK", "NEGATIVE STOCK", "CRITICAL", "LOW BUFFER")]
+    elif focus == "OVERSTOCK":
+        selected = [i for i in risk_items if i["status"] in ("OVERSTOCKED", "HEALTHY")][:20]
+    elif focus == "ANOMALY":
+        selected = [i for i in risk_items if i["status"] == "NEGATIVE STOCK" or "ACCELERATING" in i["trend"]]
+    else:
+        selected = risk_items[:28]
+
+    def _fallback_brief():
+        crit_lines = [
+            f"- **{x['material_name']}** ({x['status']}): Closing `{x['closing_stock']} {x['unit']}`, EWMA burn `{x['daily_velocity']}/d`, ~`{x['days_left']}d` left -> Order **+{x['recommended_reorder']} {x['unit']}**"
+            for x in items if x["status"] in ("OUT OF STOCK", "NEGATIVE STOCK", "CRITICAL")
+        ][:8]
+        low_lines = [
+            f"- **{x['material_name']}**: ~`{x['days_left']}d` left (`{x['closing_stock']} {x['unit']}`, safety `{x['dynamic_safety_stock']}`) -> Plan **+{x['recommended_reorder']} {x['unit']}**"
+            for x in items if x["status"] == "LOW BUFFER"
+        ][:8]
+        over_lines = [
+            f"- **{x['material_name']}**: `{x['closing_stock']} {x['unit']}` (~`{x['days_left']}d` cover) — pause purchasing."
+            for x in items if x["status"] == "OVERSTOCKED"
+        ][:5]
+        md = (
+            f"### AI Supply Chain Risk Brief (Anchor: {kpis['anchor_date']})\n\n"
+            f"**Plant Burn:** `{kpis['total_daily_burn_kg']:,.1f} Kg/day` + `{kpis['total_daily_burn_ltr']:,.1f} Ltr/day` across `{kpis['factory_op_days_30d']}` operating days.\n\n"
+            f"#### 1. Immediate Stoppage & Ledger Alerts ({kpis['critical_count']})\n"
+            + ("\n".join(crit_lines) if crit_lines else "- None.")
+            + f"\n\n#### 2. Low Buffer — Schedule PO This Week ({kpis['low_count']})\n"
+            + ("\n".join(low_lines) if low_lines else "- None.")
+            + (f"\n\n#### 3. Working-Capital Overstock Hold ({kpis['overstocked_count']})\n" + "\n".join(over_lines) if over_lines else "")
+        )
+        return md
+
+    try:
+        import google.generativeai as genai
+        from ai_agent.views import _get_effective_ai_config
+
+        cfg = _get_effective_ai_config()
+        api_key = cfg.get("api_key", "")
+        if not api_key:
+            return Response({"brief": _fallback_brief(), "source": "algorithmic", "model": "deterministic-v2"})
+
+        genai.configure(api_key=api_key)
+        sys_prompt = (
+            "You are the Chief Supply Chain & Procurement AI Strategist for Radhu Industries (Cycle Tyres, Auto Tyres, Cycle Tubes compounding plant in India).\n"
+            "Analyze the live EWMA + statistical safety-stock raw material telemetry JSON provided and give crisp, practical factory guidance in clear Hinglish/English with exact numbers.\n"
+            "Structure your answer concisely with headings:\n"
+            "1) Immediate Action Today (Out-of-stock active items & Critical <7d items with exact PO qty)\n"
+            "2) Ledger Data Audits (Negative closing balances where GRN/Inward bill entry is missing — do NOT blindly order without checking store receipt!)\n"
+            "3) Low Buffer & Accelerating Demand Watchlist (items surging 7d vs 30d or low batch counts)\n"
+            "4) Cash-Saving Hold List (Overstocked items to pause purchasing)\n"
+            "Keep numbers strictly faithful to the JSON. Do not invent suppliers or rates not shown."
+        )
+        user_msg = (
+            f"Anchor Full Sheet Date: {kpis['anchor_date']} (data lag: {kpis['data_lag_days']}d), "
+            f"Active Factory Days (30d): {kpis['factory_op_days_30d']}, "
+            f"Factory Burn: {kpis['total_daily_burn_kg']} Kg/day + {kpis['total_daily_burn_ltr']} Ltr/day, "
+            f"Counts: Critical={kpis['critical_count']}, Low={kpis['low_count']}, Healthy={kpis['healthy_count']}, "
+            f"Overstocked={kpis['overstocked_count']}, Dormant_Excluded={kpis['dormant_count']}, Negative_Anomalies={kpis['anomaly_count']}.\n"
+            f"Focus: {focus}\n"
+            f"User Question: {question or 'Give complete actionable procurement & stoppage prevention plan for today and next 15 days.'}\n\n"
+            f"Telemetry JSON:\n{json.dumps(selected, ensure_ascii=False)}"
+        )
+
+        candidates = []
+        for m in ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash", cfg.get("fallback_model"), "gemini-3.6-flash"]:
+            if m and m not in candidates and "3.8" not in m and "3.7" not in m:
+                candidates.append(m)
+
+        for model_name in candidates:
+            try:
+                model = genai.GenerativeModel(
+                    model_name=model_name,
+                    system_instruction=sys_prompt,
+                    generation_config={"temperature": 0.2},
+                )
+                resp = model.generate_content(user_msg, request_options={"timeout": 12})
+                if resp and getattr(resp, "text", None):
+                    return Response({
+                        "brief": resp.text,
+                        "source": "gemini",
+                        "model": model_name,
+                        "kpis": kpis,
+                    })
+            except Exception:
+                continue
+
+        return Response({"brief": _fallback_brief(), "source": "algorithmic_fallback", "model": "deterministic-v2", "kpis": kpis})
+    except Exception:
+        return Response({"brief": _fallback_brief(), "source": "algorithmic_fallback", "model": "deterministic-v2", "kpis": kpis})
+
+
 @api_view(["GET"])
 
 @permission_classes([AllowAny])

@@ -23,6 +23,7 @@ urlpatterns = [
     # Current Stock & Forecast
     path('current-stock/', views.current_stock_view, name='current-stock'),
     path('forecast/', views.stock_forecast_view, name='stock-forecast'),
+    path('forecast/ai-brief/', views.stock_forecast_ai_brief_view, name='stock-forecast-ai-brief'),
 
     # Factory Format Daily Stock Sheet & Excel Export
     path('daily-sheet/', views.daily_stock_sheet_view, name='daily-stock-sheet'),
