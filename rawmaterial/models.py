@@ -1,6 +1,9 @@
 from django.db import models
 from django.contrib.auth.models import User
 from django.utils import timezone
+from django.db.models.signals import post_save, post_delete
+from django.dispatch import receiver
+from decimal import Decimal
 
 
 # ─── Tally Card / Stock Ledger Models ─────────────────────────────────────────
@@ -71,13 +74,76 @@ class StockEntry(models.Model):
 
     def save(self, *args, **kwargs):
         # Auto-calculate closing
-        self.closing = (self.opening or 0) + (self.received_quantity or 0) - (self.used_quantity or 0)
+        open_val = self.opening or Decimal("0.00")
+        recv_val = self.received_quantity or Decimal("0.00")
+        used_val = self.used_quantity or Decimal("0.00")
+        self.closing = open_val + recv_val - used_val
         if self.rate_per_unit and self.received_quantity:
             self.total_cost = self.rate_per_unit * self.received_quantity
         super().save(*args, **kwargs)
 
+    @classmethod
+    def recalculate_ledger(cls, material_id, from_date=None):
+        """
+        Recalculates all opening and closing balances for a material in chronological order.
+        Ensures that for every date:
+          entry.opening = previous_entry.closing (first entry retains its opening)
+          entry.closing = entry.opening + entry.received_quantity - entry.used_quantity
+          entry.total_cost = entry.rate_per_unit * entry.received_quantity
+        Updates database and returns the list of updated entries.
+        """
+        qs = cls.objects.filter(material_id=material_id).order_by("date", "id")
+        if not qs.exists():
+            return []
+
+        if from_date:
+            prev = cls.objects.filter(material_id=material_id, date__lt=from_date).order_by("-date", "-id").first()
+            running_balance = prev.closing if prev else Decimal("0.00")
+            target_entries = list(qs.filter(date__gte=from_date))
+        else:
+            all_entries = list(qs)
+            first = all_entries[0]
+            running_balance = (first.opening or Decimal("0.00")) + (first.received_quantity or Decimal("0.00")) - (first.used_quantity or Decimal("0.00"))
+            first.closing = running_balance
+            if first.rate_per_unit and first.received_quantity:
+                first.total_cost = first.rate_per_unit * first.received_quantity
+            target_entries = all_entries[1:]
+
+        updated = []
+        for entry in target_entries:
+            entry.opening = running_balance
+            recv = entry.received_quantity or Decimal("0.00")
+            used = entry.used_quantity or Decimal("0.00")
+            rate = entry.rate_per_unit or Decimal("0.00")
+            
+            entry.closing = entry.opening + recv - used
+            if rate and recv:
+                entry.total_cost = rate * recv
+            
+            running_balance = entry.closing
+            updated.append(entry)
+
+        if updated:
+            cls.objects.bulk_update(
+                updated,
+                ["opening", "closing", "total_cost"],
+                batch_size=500
+            )
+        return updated
+
     def __str__(self):
         return f"{self.material} - {self.date}"
+
+
+@receiver(post_save, sender=StockEntry)
+def on_stock_entry_saved(sender, instance, **kwargs):
+    if not getattr(instance, "_skip_ledger_recalc", False):
+        StockEntry.recalculate_ledger(instance.material_id, from_date=instance.date)
+
+
+@receiver(post_delete, sender=StockEntry)
+def on_stock_entry_deleted(sender, instance, **kwargs):
+    StockEntry.recalculate_ledger(instance.material_id, from_date=instance.date)
 
 
 # ─── Existing Model ────────────────────────────────────────────────────────────
