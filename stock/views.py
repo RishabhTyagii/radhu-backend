@@ -281,8 +281,10 @@ def dashboard(request):
     )
     today_prod_count = (today_prod_all["q"] or 0) + (today_prod_all["s"] or 0) + (today_prod_all["t"] or 0)
     today_disp_count = DailyEntry.objects.filter(entry_type="dispatch", date=today).aggregate(Sum("quantity"))["quantity__sum"] or 0
+    latest_entry_date = DailyEntry.objects.order_by("-date").values_list("date", flat=True).first()
+    latest_dispatch_date = DailyEntry.objects.filter(entry_type="dispatch").order_by("-date").values_list("date", flat=True).first()
 
-    return Response({
+    response = Response({
         "selected_month": month_param or "custom",
         "start_date": str(filter_start) if filter_start else None,
         "end_date": str(filter_end) if filter_end else None,
@@ -290,11 +292,16 @@ def dashboard(request):
         "stats": {
             "today_production": today_prod_count,
             "today_dispatch": today_disp_count,
+            "latest_entry_date": str(latest_entry_date) if latest_entry_date else None,
+            "latest_dispatch_date": str(latest_dispatch_date) if latest_dispatch_date else None,
             "month_prod_total": tot_prod_total,
             "month_prod_first": tot_prod_first,
             "month_prod_second": tot_prod_second,
             "month_prod_third": tot_prod_third,
             "month_sale_first": tot_sale_first,
+            "month_sale_second": tot_sale_second,
+            "month_sale_third": tot_sale_third,
+            "month_sale_total": tot_sale_first + tot_sale_second + tot_sale_third,
             "closing_first": tot_closing_first,
             "closing_second": tot_closing_second,
             "closing_third": tot_closing_third,
@@ -319,6 +326,8 @@ def dashboard(request):
         },
         "items": items_data,
     })
+    response["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return response
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])

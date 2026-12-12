@@ -310,12 +310,13 @@ def dashboard(request):
 
     grand_total_sale = tot_month_sale_first + tot_month_sale_second + tot_c_sale + tot_rfm_sale
 
-    # Build available months list dynamically
+    # Build available months list dynamically (reverse-chronological order)
     entry_dates = CycleTyreEntry.objects.dates("date", "month", order="DESC")
-    month_set = set()
-    available_months = [{"value": "all", "label": "All Time / Overall"}]
+    months_dict = {}
+    for ed in entry_dates:
+        val = f"{ed.year}-{ed.month:02d}"
+        months_dict[val] = ed.strftime("%B %Y")
 
-    # Pre-populate known months
     standard_months = [
         ("2026-08", "August 2026"),
         ("2026-07", "July 2026"),
@@ -324,17 +325,17 @@ def dashboard(request):
         ("2026-04", "April 2026"),
     ]
     for val, lbl in standard_months:
-        available_months.append({"value": val, "label": lbl})
-        month_set.add(val)
+        if val not in months_dict:
+            months_dict[val] = lbl
 
-    for ed in entry_dates:
-        val = f"{ed.year}-{ed.month:02d}"
-        if val not in month_set:
-            lbl = ed.strftime("%B %Y")
-            available_months.append({"value": val, "label": lbl})
-            month_set.add(val)
+    available_months = [{"value": "all", "label": "All Time / Overall"}]
+    for val in sorted(months_dict.keys(), reverse=True):
+        available_months.append({"value": val, "label": months_dict[val]})
 
-    return Response({
+    latest_entry_date = CycleTyreEntry.objects.order_by("-date").values_list("date", flat=True).first()
+    latest_sale_date = CycleTyreEntry.objects.filter(entry_type="sale").order_by("-date").values_list("date", flat=True).first()
+
+    response = Response({
         "selected_month": month_param or "custom",
         "start_date": str(filter_start) if filter_start else None,
         "end_date": str(filter_end) if filter_end else None,
@@ -342,6 +343,8 @@ def dashboard(request):
         "stats": {
             "today_production": today_prod_total,
             "today_sale": today_sale,
+            "latest_entry_date": str(latest_entry_date) if latest_entry_date else None,
+            "latest_sale_date": str(latest_sale_date) if latest_sale_date else None,
             "month_prod_total": tot_month_prod_total,
             "month_prod_first": tot_month_prod_first,
             "month_prod_second": tot_month_prod_second,
@@ -377,6 +380,8 @@ def dashboard(request):
         },
         "items": items_data,
     })
+    response["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return response
 
 
 @api_view(["POST"])

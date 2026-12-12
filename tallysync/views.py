@@ -29,15 +29,8 @@ def _to_decimal(value):
         return Decimal("0")
 
 
-def _reduce_stock_for_item(module, item, qty, voucher_number, voucher_date, party_name, tally_item_name="", pending_id=None):
-    """Create a sale/dispatch entry for this item, reducing its appropriate stock bucket:
-       - 1st Grade / Main Stock (including export dispatches)
-       - B Grade (2nd Grade Stock)
-       - C Grade (3rd Grade / Reject / RFM Stock)
-    """
-    if item is None:
-        return False, "Mapped item not found in the module (was it deleted?)."
-
+def _resolve_stock_target(module, item, voucher_number, party_name, tally_item_name="", pending_id=None):
+    """Resolve target Entry model, bucket, stock_field, and remark for a mapped stock item."""
     category_override = None
     if pending_id:
         pending = TallyPendingItem.objects.filter(pk=pending_id).first()
@@ -45,20 +38,29 @@ def _reduce_stock_for_item(module, item, qty, voucher_number, voucher_date, part
             category_override = pending.category_override
 
     name_lower = str(tally_item_name or "").lower()
-
     item_size_lower = (getattr(item, "size", "") or "").strip().lower()
     item_brand_lower = (getattr(item, "brand", "") or "").strip().lower()
-    is_c_grade = (category_override == "cgrade") or any(k in name_lower for k in ["c grade", "c-grade", "3rd grade", "3rd", "c_grade", "c.grade", "reject", "scrap", "scarp"]) or ("c-grade" in item_size_lower)
-    is_b_grade = ((category_override == "bgrade") or any(k in name_lower for k in ["b grade", "b-grade", "2nd grade", "2nd", "b_grade", "b.grade"])) and not is_c_grade
-    is_rfm = ("rfm" in name_lower) or ("return from market" in name_lower) or ((item_size_lower == "rfm" or "return from market" in item_brand_lower) and not is_b_grade and not is_c_grade)
+    is_c_grade = (
+        (category_override == "cgrade")
+        or any(k in name_lower for k in ["c grade", "c-grade", "3rd grade", "3rd", "c_grade", "c.grade", "reject", "scrap", "scarp"])
+        or ("c-grade" in item_size_lower)
+    )
+    is_b_grade = (
+        (category_override == "bgrade")
+        or any(k in name_lower for k in ["b grade", "b-grade", "2nd grade", "2nd", "b_grade", "b.grade"])
+    ) and not is_c_grade
+    is_rfm = (
+        ("rfm" in name_lower)
+        or ("return from market" in name_lower)
+        or ((item_size_lower == "rfm" or "return from market" in item_brand_lower) and not is_b_grade and not is_c_grade)
+    )
 
-    # Detect Export bills by voucher number prefix RI/EX/, EX/, or party name
     vch_upper = str(voucher_number or "").upper().strip()
     is_export = (
-        vch_upper.startswith("RI/EX/") or 
-        vch_upper.startswith("EX/") or 
-        "/EX/" in vch_upper or 
-        "EXPORT" in str(party_name or "").upper()
+        vch_upper.startswith("RI/EX/")
+        or vch_upper.startswith("EX/")
+        or "/EX/" in vch_upper
+        or "EXPORT" in str(party_name or "").upper()
     )
 
     base_remark = f"Tally auto-sync | Party: {party_name or '-'}"
@@ -68,87 +70,250 @@ def _reduce_stock_for_item(module, item, qty, voucher_number, voucher_date, part
     if module == "tyre":
         from stock.models import DailyEntry
         if is_c_grade:
-            bucket = "third_stock"
-            current = getattr(item, "third_stock", 0)
-            stock_field = "third_stock"
-            remark = f"{base_remark} [C-Grade / 3rd Stock]"
+            bucket, stock_field, remark = "third_stock", "third_stock", f"{base_remark} [C-Grade / 3rd Stock]"
         elif is_b_grade:
-            bucket = "second_stock"
-            current = getattr(item, "second_stock", 0)
-            stock_field = "second_stock"
-            remark = f"{base_remark} [B-Grade / 2nd Stock]"
+            bucket, stock_field, remark = "second_stock", "second_stock", f"{base_remark} [B-Grade / 2nd Stock]"
         else:
-            bucket = "stock"
-            current = item.stock
-            stock_field = "stock"
-            remark = base_remark
+            bucket, stock_field, remark = "stock", "stock", base_remark
+        return DailyEntry, "tyre_item", "dispatch", bucket, stock_field, remark
 
-        with transaction.atomic():
-            setattr(item, stock_field, current - qty)
-            item.save(update_fields=[stock_field])
-            DailyEntry.objects.create(
-                tyre_item=item, entry_type="dispatch", bucket=bucket,
-                quantity=qty, date=voucher_date, bill_number=voucher_number,
-                remark=remark, user=None,
-            )
-
-    elif module == "tube":
+    if module == "tube":
         from cycletube.models import CycleTubeEntry
         if is_rfm or is_c_grade:
             bucket = "rfm_stock"
-            current = item.rfm_stock
             stock_field = "rfm_stock"
             remark = f"{base_remark} [RFM Stock]" if is_rfm else f"{base_remark} [C-Grade / Reject Stock]"
         else:
-            bucket = "stock"
-            current = item.stock
-            stock_field = "stock"
-            remark = base_remark
+            bucket, stock_field, remark = "stock", "stock", base_remark
+        return CycleTubeEntry, "tube_item", "sale", bucket, stock_field, remark
 
-        with transaction.atomic():
-            setattr(item, stock_field, current - qty)
-            item.save(update_fields=[stock_field])
-            CycleTubeEntry.objects.create(
-                tube_item=item, entry_type="sale", bucket=bucket,
-                quantity=qty, date=voucher_date, bill_number=voucher_number,
-                remark=remark, user=None,
-            )
-
-    elif module == "cycletyre":
+    if module == "cycletyre":
         from cycletyres.models import CycleTyreEntry
         if is_rfm:
-            bucket = "rfm_stock"
-            current = item.rfm_stock
-            stock_field = "rfm_stock"
-            remark = f"{base_remark} [RFM Stock]"
+            bucket, stock_field, remark = "rfm_stock", "rfm_stock", f"{base_remark} [RFM Stock]"
         elif is_c_grade:
-            bucket = "rejected_stock"
-            current = getattr(item, "rejected_stock", 0)
-            stock_field = "rejected_stock"
-            remark = f"{base_remark} [C-Grade / Reject Stock]"
+            bucket, stock_field, remark = "rejected_stock", "rejected_stock", f"{base_remark} [C-Grade / Reject Stock]"
         elif is_b_grade:
-            bucket = "second_stock"
-            current = item.second_stock
-            stock_field = "second_stock"
-            remark = f"{base_remark} [B-Grade Stock]"
+            bucket, stock_field, remark = "second_stock", "second_stock", f"{base_remark} [B-Grade Stock]"
         else:
-            bucket = "stock"
-            current = item.stock
-            stock_field = "stock"
-            remark = base_remark
+            bucket, stock_field, remark = "stock", "stock", base_remark
+        return CycleTyreEntry, "tyre_item", "sale", bucket, stock_field, remark
 
-        with transaction.atomic():
-            setattr(item, stock_field, current - qty)
-            item.save(update_fields=[stock_field])
-            CycleTyreEntry.objects.create(
-                tyre_item=item, entry_type="sale", bucket=bucket,
-                quantity=qty, date=voucher_date, bill_number=voucher_number,
-                remark=remark, user=None,
-            )
-    else:
+    return None, None, None, None, None, None
+
+
+def _reduce_stock_for_item(module, item, qty, voucher_number, voucher_date, party_name, tally_item_name="", pending_id=None):
+    """Create a sale/dispatch entry for this item, reducing its appropriate stock bucket:
+       - 1st Grade / Main Stock (including export dispatches)
+       - B Grade (2nd Grade Stock)
+       - C Grade (3rd Grade / Reject / RFM Stock)
+    """
+    if item is None:
+        return False, "Mapped item not found in the module (was it deleted?)."
+
+    entry_model, fk_field, entry_type, bucket, stock_field, remark = _resolve_stock_target(
+        module, item, voucher_number, party_name, tally_item_name=tally_item_name, pending_id=pending_id
+    )
+    if entry_model is None:
         return False, f"Unknown module '{module}'."
 
+    with transaction.atomic():
+        current = getattr(item, stock_field, 0)
+        setattr(item, stock_field, current - qty)
+        item.save(update_fields=[stock_field])
+        entry_model.objects.create(**{
+            fk_field: item,
+            "entry_type": entry_type,
+            "bucket": bucket,
+            "quantity": qty,
+            "date": voucher_date,
+            "bill_number": voucher_number,
+            "remark": remark,
+            "user": None,
+        })
+
     return True, "ok"
+
+
+def _restore_stock_for_item(module, item, qty_to_restore, voucher_number, party_name, tally_item_name=""):
+    """Reverse prior Tally auto-sync entries up to qty_to_restore when an existing voucher is edited."""
+    if item is None or qty_to_restore <= 0:
+        return 0
+
+    entry_model, fk_field, entry_type, bucket, stock_field, _ = _resolve_stock_target(
+        module, item, voucher_number, party_name, tally_item_name=tally_item_name
+    )
+    if entry_model is None:
+        return 0
+
+    restored = 0
+    with transaction.atomic():
+        entries = list(entry_model.objects.filter(**{
+            fk_field: item,
+            "entry_type": entry_type,
+            "bucket": bucket,
+            "bill_number": voucher_number,
+            "remark__startswith": "Tally auto-sync",
+        }).order_by("-id"))
+
+        rem = qty_to_restore
+        for entry in entries:
+            if rem <= 0:
+                break
+            if entry.quantity <= rem:
+                rem -= entry.quantity
+                restored += entry.quantity
+                entry.delete()
+            else:
+                entry.quantity -= rem
+                entry.save(update_fields=["quantity"])
+                restored += rem
+                rem = 0
+
+        if restored > 0:
+            current = getattr(item, stock_field, 0)
+            setattr(item, stock_field, current + restored)
+            item.save(update_fields=[stock_field])
+
+    return restored
+
+
+def _group_invoice_items(items_list):
+    """Aggregate line items by lowercased tally item name while preserving original display name."""
+    grouped = {}
+    for line in (items_list or []):
+        name = str(line.get("name", "")).strip()
+        if not name:
+            continue
+        qty = int(line.get("qty", 0) or 0)
+        key = name.lower()
+        if key in grouped:
+            grouped[key]["qty"] += qty
+        else:
+            grouped[key] = {"name": name, "qty": qty}
+    return grouped
+
+
+def _reconcile_existing_invoice(invoice, old_items, new_items, old_date, new_date, party_name):
+    """Safely reconcile stock entries and pending items when Tally re-sends an updated voucher."""
+    voucher_number = invoice.voucher_number
+    changed_logs = []
+
+    if old_date != new_date:
+        from stock.models import DailyEntry
+        from cycletube.models import CycleTubeEntry
+        from cycletyres.models import CycleTyreEntry
+        updated_dates = 0
+        for model in (DailyEntry, CycleTyreEntry, CycleTubeEntry):
+            updated_dates += model.objects.filter(
+                bill_number=voucher_number, remark__startswith="Tally auto-sync"
+            ).update(date=new_date)
+        if updated_dates:
+            changed_logs.append(f"voucher date updated {old_date} -> {new_date} on {updated_dates} entries")
+
+    old_map = _group_invoice_items(old_items)
+    new_map = _group_invoice_items(new_items)
+
+    # Also inspect existing Tally auto-sync entries across modules in case an item had partial sync or edits
+    all_keys = list(new_map.keys()) + [k for k in old_map.keys() if k not in new_map]
+
+    for key in all_keys:
+        old_qty = old_map.get(key, {}).get("qty", 0)
+        new_info = new_map.get(key)
+        new_qty = new_info["qty"] if new_info else 0
+        tally_name = (new_info["name"] if new_info else old_map[key]["name"])
+
+        if old_qty == new_qty:
+            # Ensure unresolved pending items exist if invoice wasn't synced yet and mapping is still missing
+            if new_qty > 0 and not invoice.stock_synced:
+                mapping = TallyItemMapping.objects.filter(tally_item_name__iexact=tally_name).first()
+                has_pending = TallyPendingItem.objects.filter(
+                    invoice=invoice, tally_item_name__iexact=tally_name, resolved=False
+                ).exists()
+                if not mapping and not has_pending:
+                    # Only create pending if no auto-sync entry already exists for this bill + tally name
+                    TallyPendingItem.objects.create(
+                        invoice=invoice, tally_item_name=tally_name, qty=new_qty,
+                        voucher_number=voucher_number, voucher_date=new_date,
+                        party_name=party_name, reason="unmapped",
+                    )
+            continue
+
+        pending_qs = TallyPendingItem.objects.filter(
+            invoice=invoice, tally_item_name__iexact=tally_name, resolved=False
+        )
+        pending_obj = pending_qs.first()
+        mapping = TallyItemMapping.objects.filter(tally_item_name__iexact=tally_name).first()
+
+        if new_qty == 0:
+            # Line removed from invoice
+            if pending_obj:
+                pending_qs.delete()
+                changed_logs.append(f"removed pending '{tally_name}'")
+            elif mapping:
+                restored = _restore_stock_for_item(
+                    mapping.module, mapping.get_item(), old_qty, voucher_number, party_name, tally_item_name=tally_name
+                )
+                if restored:
+                    changed_logs.append(f"reversed {restored} of removed '{tally_name}'")
+        elif new_qty > old_qty:
+            delta = new_qty - old_qty
+            if pending_obj:
+                pending_obj.qty = new_qty
+                pending_obj.voucher_date = new_date
+                pending_obj.party_name = party_name
+                pending_obj.save(update_fields=["qty", "voucher_date", "party_name"])
+                changed_logs.append(f"pending '{tally_name}' qty {old_qty}->{new_qty}")
+            elif mapping:
+                ok, msg = _reduce_stock_for_item(
+                    mapping.module, mapping.get_item(), delta,
+                    voucher_number, new_date, party_name, tally_item_name=tally_name
+                )
+                if ok:
+                    changed_logs.append(f"deducted +{delta} of '{tally_name}'")
+                else:
+                    TallyPendingItem.objects.create(
+                        invoice=invoice, tally_item_name=tally_name, qty=delta,
+                        voucher_number=voucher_number, voucher_date=new_date,
+                        party_name=party_name, reason="insufficient_stock",
+                    )
+                    changed_logs.append(f"failed +{delta} of '{tally_name}': {msg}")
+            else:
+                TallyPendingItem.objects.create(
+                    invoice=invoice, tally_item_name=tally_name, qty=new_qty,
+                    voucher_number=voucher_number, voucher_date=new_date,
+                    party_name=party_name, reason="unmapped",
+                )
+                changed_logs.append(f"unmapped new '{tally_name}' x{new_qty}")
+        else:
+            # new_qty < old_qty (qty reduced)
+            delta = old_qty - new_qty
+            if pending_obj:
+                pending_obj.qty = new_qty
+                pending_obj.voucher_date = new_date
+                pending_obj.party_name = party_name
+                pending_obj.save(update_fields=["qty", "voucher_date", "party_name"])
+                changed_logs.append(f"pending '{tally_name}' qty {old_qty}->{new_qty}")
+            elif mapping:
+                restored = _restore_stock_for_item(
+                    mapping.module, mapping.get_item(), delta, voucher_number, party_name, tally_item_name=tally_name
+                )
+                if restored:
+                    changed_logs.append(f"restored {restored} of '{tally_name}' ({old_qty}->{new_qty})")
+
+    still_pending = invoice.pending_items.filter(resolved=False).exists()
+    should_be_synced = (len(new_map) > 0) and (not still_pending)
+    if invoice.stock_synced != should_be_synced:
+        invoice.stock_synced = should_be_synced
+        invoice.save(update_fields=["stock_synced"])
+
+    if changed_logs:
+        TallySyncLog.objects.create(
+            invoice=invoice,
+            level="info",
+            message="Re-synced existing voucher: " + "; ".join(changed_logs),
+        )
+    return changed_logs
 
 
 def _maybe_mark_invoice_synced(invoice):
@@ -264,6 +429,14 @@ def tally_webhook(request):
     for line in items:
         items_sum += _to_decimal(line.get("amount", 0))
 
+    # Desktop Tally bridge bug: on multi-item bills it often sends total_value == items[0].amount
+    # and gst_total == 0. Promote total_val to items_sum whenever items_sum exceeds total_val.
+    first_line_amt = _to_decimal(items[0].get("amount", 0)) if items else Decimal("0")
+    if len(items) > 1 and items_sum > total_val:
+        if total_val <= 0 or abs(total_val - first_line_amt) <= Decimal("1.00") or gst_total <= 0:
+            total_val = items_sum
+            payload["total_value"] = float(total_val)
+
     # Auto calculate GST & Taxable if tool sent 0.0 or missing
     if gst_total <= 0 and total_val > 0:
         pos_upper = (place_of_supply or "").strip().upper()
@@ -294,9 +467,16 @@ def tally_webhook(request):
     payload["sgst"] = float(sgst_val)
     payload["igst"] = float(igst_val)
 
-    # Check if invoice already exists - if so, update fields without double deducting stock
+    # Check if invoice already exists - update fields AND reconcile any added/edited/removed line items
     existing = TallyInvoice.objects.filter(voucher_number=voucher_number).first()
     if existing:
+        try:
+            old_payload = json.loads(existing.raw_payload or "{}")
+            old_items = old_payload.get("items", [])
+        except json.JSONDecodeError:
+            old_items = []
+        old_date = existing.voucher_date
+
         existing.voucher_date = voucher_date
         existing.party_name = party_name
         existing.party_gstin = party_gstin
@@ -328,7 +508,15 @@ def tally_webhook(request):
         existing.total_value = total_val
         existing.raw_payload = json.dumps(payload, indent=2)
         existing.save()
-        return JsonResponse({"status": "updated", "voucher_number": voucher_number}, status=200)
+
+        reconciled = _reconcile_existing_invoice(
+            existing, old_items, items, old_date, voucher_date, party_name
+        )
+        return JsonResponse({
+            "status": "updated",
+            "voucher_number": voucher_number,
+            "reconciled": reconciled,
+        }, status=200)
 
     invoice = TallyInvoice.objects.create(
         voucher_number=voucher_number,
@@ -513,9 +701,15 @@ def sales_summary(request):
             pass
 
     invoices_ordered = invoices.order_by("-pk", "-voucher_date")
-    serialized = TallyInvoiceListSerializer(invoices_ordered[:1000], many=True).data
+    mapping_modules = {
+        (m.tally_item_name or "").strip().lower(): m.module
+        for m in TallyItemMapping.objects.all()
+    }
+    serialized = TallyInvoiceListSerializer(
+        invoices_ordered[:1000], many=True, context={"mapping_modules": mapping_modules}
+    ).data
 
-    return Response({
+    response = Response({
         "invoices": serialized,
         "totals": {
             "total_sale": str(agg["total_sale"] or 0),
@@ -530,6 +724,8 @@ def sales_summary(request):
         "unmapped_count": invoices.filter(stock_synced=False).count(),
         "available_ledgers": sorted(list(ledger_set)),
     })
+    response["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return response
 
 
 # ============================================================

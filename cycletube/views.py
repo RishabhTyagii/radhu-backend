@@ -232,10 +232,12 @@ def dashboard(request):
         else:
             rej_opening = rej_sale = rej_closing = 0
 
-    # Dynamic available months
+    # Dynamic available months (reverse-chronological order)
     entry_dates = CycleTubeEntry.objects.dates("date", "month", order="DESC")
-    month_set = set()
-    available_months = [{"value": "all", "label": "All Time / Overall"}]
+    months_dict = {}
+    for ed in entry_dates:
+        val = f"{ed.year}-{ed.month:02d}"
+        months_dict[val] = ed.strftime("%B %Y")
 
     standard_months = [
         ("2026-08", "August 2026"),
@@ -245,17 +247,17 @@ def dashboard(request):
         ("2026-04", "April 2026"),
     ]
     for val, lbl in standard_months:
-        available_months.append({"value": val, "label": lbl})
-        month_set.add(val)
+        if val not in months_dict:
+            months_dict[val] = lbl
 
-    for ed in entry_dates:
-        val = f"{ed.year}-{ed.month:02d}"
-        if val not in month_set:
-            lbl = ed.strftime("%B %Y")
-            available_months.append({"value": val, "label": lbl})
-            month_set.add(val)
+    available_months = [{"value": "all", "label": "All Time / Overall"}]
+    for val in sorted(months_dict.keys(), reverse=True):
+        available_months.append({"value": val, "label": months_dict[val]})
 
-    return Response({
+    latest_entry_date = CycleTubeEntry.objects.order_by("-date").values_list("date", flat=True).first()
+    latest_sale_date = CycleTubeEntry.objects.filter(entry_type="sale").order_by("-date").values_list("date", flat=True).first()
+
+    response = Response({
         "selected_month": month_param or "custom",
         "start_date": str(filter_start) if filter_start else None,
         "end_date": str(filter_end) if filter_end else None,
@@ -263,6 +265,8 @@ def dashboard(request):
         "stats": {
             "today_production": today_prod,
             "today_sale": today_sale,
+            "latest_entry_date": str(latest_entry_date) if latest_entry_date else None,
+            "latest_sale_date": str(latest_sale_date) if latest_sale_date else None,
             "month_production": tot_month_prod,
             "month_sale": tot_month_sale,
             "closing_stock": tot_closing_stock,
@@ -285,6 +289,8 @@ def dashboard(request):
         },
         "items": items_data,
     })
+    response["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return response
 
 
 @api_view(["POST"])

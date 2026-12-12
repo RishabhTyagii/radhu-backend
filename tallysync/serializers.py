@@ -1,6 +1,7 @@
 from rest_framework import serializers
 from .models import TallyItemMapping, TallyInvoice, TallySyncLog, TallyPendingItem
 import json
+import re
 
 
 class TallyItemMappingSerializer(serializers.ModelSerializer):
@@ -63,13 +64,36 @@ class TallyInvoiceListSerializer(serializers.ModelSerializer):
         try:
             payload = json.loads(obj.raw_payload or "{}")
             items = payload.get("items", [])
-            text = (" ".join(item.get("name", "") for item in items) + " " + (obj.party_name or "")).lower()
-            if "tube" in text or "tb" in text or "mld" in text or "jt" in text:
+            mapping_modules = self.context.get("mapping_modules") or {}
+            if not mapping_modules and items:
+                names = [str(it.get("name", "")).strip() for it in items if it.get("name")]
+                if names:
+                    mapping_modules = {
+                        (m.tally_item_name or "").strip().lower(): m.module
+                        for m in TallyItemMapping.objects.all()
+                    }
+
+            module_qty = {}
+            for item in items:
+                name_key = str(item.get("name", "")).strip().lower()
+                mod = mapping_modules.get(name_key)
+                if mod:
+                    qty = abs(int(item.get("qty", 0) or 0)) or 1
+                    module_qty[mod] = module_qty.get(mod, 0) + qty
+
+            if module_qty:
+                return max(module_qty.items(), key=lambda kv: kv[1])[0]
+
+            items_text = " ".join(str(item.get("name", "")) for item in items).lower()
+            if re.search(r"\b(tube|jt|tb|mld)\b", items_text) or "tube" in items_text:
+                return "tube"
+            if ("cycle" in items_text and "tyre" in items_text) or re.search(r"\b(28|26|24|22|20|16)\s*[x×]\s*1\.\d+", items_text):
+                return "cycletyre"
+            text = (items_text + " " + (obj.party_name or "")).lower()
+            if "tube" in text:
                 return "tube"
             if "cycle" in text and "tyre" in text:
                 return "cycletyre"
-            if "tyre" in text or "tl" in text or "radial" in text or "nylon" in text:
-                return "tyre"
             return "tyre"
         except Exception:
             return "all"
