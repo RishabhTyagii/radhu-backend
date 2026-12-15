@@ -49,16 +49,15 @@ def _is_special_summary_item(item):
     return ("c-grade" in sz or "c-grade" in br or sz == "rfm" or "return from market" in br)
 
 
-@api_view(["GET"])
-@permission_classes([IsAuthenticated])
-def dashboard(request):
-    # Recalculate live stocks from entries
-    _recalculate_item_stocks()
+def _compute_dashboard_data(month_param="", start_date_param="", end_date_param="", recalculate=True):
+    """Compute live Cycle Tyre dashboard payload (shared by dashboard API and Excel export)."""
+    if recalculate:
+        _recalculate_item_stocks()
 
     today = datetime.date.today()
-    start_date_param = request.query_params.get("start_date", "").strip()
-    end_date_param = request.query_params.get("end_date", "").strip()
-    month_param = request.query_params.get("month", "").strip()
+    month_param = (month_param or "").strip()
+    start_date_param = (start_date_param or "").strip()
+    end_date_param = (end_date_param or "").strip()
 
     filter_start = None
     filter_end = None
@@ -335,7 +334,7 @@ def dashboard(request):
     latest_entry_date = CycleTyreEntry.objects.order_by("-date").values_list("date", flat=True).first()
     latest_sale_date = CycleTyreEntry.objects.filter(entry_type="sale").order_by("-date").values_list("date", flat=True).first()
 
-    response = Response({
+    return {
         "selected_month": month_param or "custom",
         "start_date": str(filter_start) if filter_start else None,
         "end_date": str(filter_end) if filter_end else None,
@@ -379,7 +378,426 @@ def dashboard(request):
             "total_stock": tot_total_stock,
         },
         "items": items_data,
-    })
+    }
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def dashboard(request):
+    payload = _compute_dashboard_data(
+        month_param=request.query_params.get("month", ""),
+        start_date_param=request.query_params.get("start_date", ""),
+        end_date_param=request.query_params.get("end_date", ""),
+        recalculate=True,
+    )
+    response = Response(payload)
+    response["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return response
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def export_daily_stock(request):
+    """Export Cycle Tyre Daily Stock report in exact cy tyre.xlsx workbook format."""
+    import calendar
+    from io import BytesIO
+    import openpyxl
+    from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+    from openpyxl.utils import get_column_letter
+    from django.http import HttpResponse
+
+    month_param = request.query_params.get("month", "").strip()
+    start_date_param = request.query_params.get("start_date", "").strip()
+    end_date_param = request.query_params.get("end_date", "").strip()
+
+    curr = _compute_dashboard_data(
+        month_param=month_param,
+        start_date_param=start_date_param,
+        end_date_param=end_date_param,
+        recalculate=True,
+    )
+    selected_month = curr["selected_month"]
+
+    prev_data = None
+    curr_period_label = "OVERALL"
+    prev_period_label = "PRIOR PERIOD"
+    if selected_month not in ("all", "custom") and "-" in selected_month:
+        try:
+            y, m = map(int, selected_month.split("-"))
+            curr_period_label = f"{calendar.month_name[m].upper()} {y}"
+            py, pm = (y - 1, 12) if m == 1 else (y, m - 1)
+            prev_month_str = f"{py}-{pm:02d}"
+            prev_period_label = f"{calendar.month_name[pm].upper()} {py}"
+            prev_data = _compute_dashboard_data(month_param=prev_month_str, recalculate=False)
+        except (ValueError, IndexError):
+            pass
+    elif selected_month == "custom" and curr.get("start_date") and curr.get("end_date"):
+        curr_period_label = f"{curr['start_date']} TO {curr['end_date']}"
+
+    def _parse_ply(box_type):
+        s = str(box_type or "").strip()
+        if not s or s in ("-", "."):
+            return None
+        m = re.match(r"^\s*(\d+)", s)
+        if m:
+            return int(m.group(1))
+        return s
+
+    def _item_order_key(it):
+        sku = str(it.get("sku") or "").strip().upper()
+        if sku == "CTRS1" or (it.get("size") or "").strip().lower() == "scrap":
+            return (9, "", 99999, sku)
+        return sku_sort_key(sku, fallback=it.get("size", ""))
+
+    # Filter out standalone C-grade (CTRJ1) and RFM (CTRFM1) rows; CTRS1 represents Scrap/C-Grade
+    raw_items = curr.get("items", [])
+    regular_rows = []
+    ctrs_row = None
+    for it in raw_items:
+        sku = str(it.get("sku") or "").strip().upper()
+        sz_l = str(it.get("size") or "").strip().lower()
+        br_l = str(it.get("brand") or "").strip().lower()
+        if sku in ("CTRJ1", "CTRFM1") or "c-grade" in sz_l or "c-grade" in br_l or sz_l == "rfm" or "return from market" in br_l:
+            continue
+        if sku == "CTRS1" or sz_l == "scrap":
+            ctrs_row = it
+            continue
+        regular_rows.append(it)
+
+    regular_rows.sort(key=_item_order_key)
+    all_rows = regular_rows + ([ctrs_row] if ctrs_row else [{"sku": "CTRS1", "size": "Scrap", "material": "MIX", "box_type": "MIX", "brand": "Cycle Tyre Scrap", "weight": None}])
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+
+    # Exact styles matching cy tyre.xlsx (TableStyleMedium2 + accent colors)
+    NUM_FMT = '_-* #,##0_-;\\-* #,##0_-;_-* "-"??_-;_-@_-'
+    DIFF_FMT = '#,##0_ ;\\-#,##0\\ '
+
+    med_side = Side(style="medium", color="000000")
+    thin_side = Side(style="thin", color="000000")
+
+    fill_yellow = PatternFill("solid", fgColor="FFFF00")
+    fill_hdr = PatternFill("solid", fgColor="305496")
+    fill_green = PatternFill("solid", fgColor="E2EFDA")
+    fill_blue = PatternFill("solid", fgColor="DDEBF7")
+    fill_white = PatternFill("solid", fgColor="FFFFFF")
+    fill_stripe = PatternFill("solid", fgColor="D9E1F2")
+
+    font_reg = Font(name="Calibri", size=11, bold=False, color="000000")
+    font_bold = Font(name="Calibri", size=11, bold=True, color="000000")
+    font_hdr = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    font_sum_lbl = Font(name="Calibri", size=12, bold=True, color="000000")
+    font_sum_val = Font(name="Calibri", size=12, bold=False, color="000000")
+    font_red = Font(name="Calibri", size=11, bold=False, color="FF0000")
+
+    al_center = Alignment(horizontal="center", vertical="center")
+    al_left = Alignment(horizontal="left", vertical="center")
+    al_right = Alignment(horizontal="right", vertical="center")
+    al_hdr = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    # Row heights & merges
+    ws.row_dimensions[3].height = 15.0
+    ws.row_dimensions[4].height = 15.0
+    ws.row_dimensions[5].height = 29.4
+
+    ws.merge_cells("B2:D2")
+    ws.merge_cells("C3:D3")
+    ws.merge_cells("K4:N4")
+    ws.merge_cells("O4:Q4")
+    ws.merge_cells("S4:U4")
+
+    ws["B2"] = "Radhu Industries"
+    ws["B2"].font = font_bold
+    ws["B2"].alignment = al_left
+
+    ws["B3"] = "STOCK "
+    ws["B3"].font = font_bold
+    ws["B3"].fill = fill_yellow
+    ws["B3"].alignment = al_left
+
+    ws["C3"] = "=TODAY()"
+    ws["C3"].font = font_reg
+    ws["C3"].fill = fill_yellow
+    ws["C3"].alignment = al_left
+    ws["C3"].number_format = "mm-dd-yy"
+    ws["D3"].fill = fill_yellow
+
+    ws["B4"] = "CYCLE TYRE"
+    ws["B4"].font = font_bold
+    ws["B4"].alignment = al_left
+
+    group_headers = [
+        (11, 14, "PRODUCTION"),
+        (15, 17, "SALE"),
+        (19, 21, "CLOSING STOCK"),
+    ]
+    for c1, c2, title in group_headers:
+        ws.cell(4, c1, title).font = font_reg
+        ws.cell(4, c1).alignment = al_center
+        for cc in range(c1, c2 + 1):
+            ws.cell(4, cc).border = Border(
+                left=med_side if cc == c1 else None,
+                right=med_side if cc == c2 else None,
+                top=med_side,
+            )
+
+    headers = [
+        "S.NO.", "CODE", "SIZE", "TYPE", "PLY RATING", "BRAND", "WEIGHT PER PCS",
+        "LAST CL (1ST)", "LAST CL (2ND)",
+        "PROD (A)", "PROD (B)", "PROD (C)", "PROD (TOTAL)",
+        "SALE (A)", "SALE (B)", "TOTAL SALE",
+        "RFM", "CLOSING (A)", "CLOSING (B)", "TOTAL STOCK",
+    ]
+    for idx, hdr_text in enumerate(headers):
+        col_i = 2 + idx
+        cell = ws.cell(5, col_i, hdr_text)
+        cell.font = font_hdr
+        cell.fill = fill_hdr
+        cell.alignment = al_hdr
+        if col_i >= 11:
+            cell.number_format = NUM_FMT
+        left_b = med_side if col_i in (2, 11, 15) else thin_side
+        right_b = med_side if col_i in (14, 17, 21) else (None if col_i == 10 else thin_side)
+        cell.border = Border(left=left_b, right=right_b, top=med_side, bottom=med_side)
+
+    start_row = 6
+    totals_row = start_row + len(all_rows)
+    last_data_row = totals_row - 1
+
+    curr_totals = curr["totals"]
+    c_sale_total = int(curr_totals.get("month_sale_rejected") or 0)
+    rfm_sale_total = int(curr_totals.get("month_sale_rfm") or 0)
+
+    for idx, item in enumerate(all_rows):
+        r = start_row + idx
+        sku_str = str(item.get("sku") or "").strip()
+        is_scrap = (sku_str.upper() == "CTRS1") or (str(item.get("size") or "").strip().lower() == "scrap")
+        row_fill = fill_stripe if idx % 2 == 1 else fill_white
+
+        ws.cell(r, 2, idx + 1)
+        ws.cell(r, 3, sku_str)
+        ws.cell(r, 4, "Scrap" if is_scrap else item.get("size", ""))
+        ws.cell(r, 5, "MIX" if is_scrap else (item.get("material") or "-"))
+        ws.cell(r, 6, "MIX" if is_scrap else _parse_ply(item.get("box_type")))
+        ws.cell(r, 7, "Cycle Tyre Scrap" if is_scrap else (item.get("brand") or "-"))
+
+        if is_scrap:
+            ws.cell(r, 8, None)
+            ws.cell(r, 9, 0)
+            ws.cell(r, 10, 0)
+            ws.cell(r, 11, 0)
+            ws.cell(r, 12, 0)
+            ws.cell(r, 13, None)
+            ws.cell(r, 14, f"=SUM(K{r}:M{r})")
+            ws.cell(r, 15, 0)
+            ws.cell(r, 16, 0)
+            ws.cell(r, 17, c_sale_total)
+            ws.cell(r, 18, rfm_sale_total)
+            ws.cell(r, 19, 0)
+            ws.cell(r, 20, 0)
+            ws.cell(r, 21, f"=M{totals_row}-Q{r}-R{r}" if rfm_sale_total else f"=M{totals_row}-Q{r}")
+        else:
+            wt = item.get("weight")
+            ws.cell(r, 8, float(wt) if wt is not None and float(wt) > 0 else None)
+            ws.cell(r, 9, int(item.get("prev_closing_first") or 0))
+            ws.cell(r, 10, int(item.get("prev_closing_second") or 0))
+            ws.cell(r, 11, int(item.get("month_prod_first") or 0))
+            ws.cell(r, 12, int(item.get("month_prod_second") or 0))
+            ws.cell(r, 13, int(item.get("month_prod_rejected") or 0))
+            ws.cell(r, 14, f"=K{r}+L{r}+M{r}")
+            ws.cell(r, 15, int(item.get("month_sale_first") or 0))
+            ws.cell(r, 16, int(item.get("month_sale_second") or 0))
+            ws.cell(r, 17, f"=O{r}+P{r}")
+            ws.cell(r, 18, 0)
+            ws.cell(r, 19, int(item.get("closing_first") or 0))
+            ws.cell(r, 20, int(item.get("closing_second") or 0))
+            ws.cell(r, 21, f"=S{r}+T{r}")
+
+        top_b = None if r == start_row else thin_side
+        bot_b = None if r == last_data_row else thin_side
+        for col_i in range(2, 22):
+            c = ws.cell(r, col_i)
+            c.font = font_reg
+            c.fill = row_fill
+            c.alignment = al_left if col_i in (4, 7) else al_center
+            if col_i >= 11:
+                c.number_format = NUM_FMT
+            left_b = med_side if col_i in (2, 11) else (None if col_i in (8, 9) else thin_side)
+            right_b = med_side if col_i in (7, 14, 17, 21) else (None if col_i in (8, 10) else thin_side)
+            c.border = Border(left=left_b, right=right_b, top=top_b, bottom=bot_b)
+
+    # Totals Row
+    ws.row_dimensions[totals_row].height = 15.0
+    ws.cell(totals_row, 2, f"TOTALS ({len(all_rows)} items)")
+    for col_i in range(9, 22):
+        col_ltr = get_column_letter(col_i)
+        ws.cell(totals_row, col_i, f"=SUM({col_ltr}{start_row}:{col_ltr}{last_data_row})")
+
+    for col_i in range(2, 22):
+        c = ws.cell(totals_row, col_i)
+        c.font = font_bold if (col_i == 2 or col_i >= 11) else font_reg
+        c.alignment = al_left if col_i == 2 else al_center
+        if col_i in (14, 17, 21):
+            c.fill = fill_green
+        elif col_i in (19, 20):
+            c.fill = fill_white
+        if col_i >= 11:
+            c.number_format = NUM_FMT
+        left_b = med_side if col_i in (2, 11, 14, 15, 17, 21) else (None if col_i == 18 else thin_side)
+        right_b = med_side if col_i in (14, 17, 21) else (None if col_i in (10, 13, 16, 20) else thin_side)
+        c.border = Border(left=left_b, right=right_b, top=med_side, bottom=med_side)
+
+    # Register Excel Table matching Table7 / TableStyleMedium2
+    tab = Table(displayName="Table7", ref=f"B5:U{totals_row}")
+    tab.tableStyleInfo = TableStyleInfo(
+        name="TableStyleMedium2", showFirstColumn=False, showLastColumn=False, showRowStripes=True, showColumnStripes=False
+    )
+    ws.add_table(tab)
+
+    # Bottom Monthly Reconciliation Summary Block (mirrors cy tyre.xlsx Rows 69..77)
+    r_sum = totals_row + 2
+    for offset, h in [(1, 15.6), (2, 15.6), (3, 16.2), (4, 15.6), (5, 16.2), (8, 15.0)]:
+        ws.row_dimensions[r_sum + offset].height = h
+
+    prev_tots = prev_data["totals"] if prev_data else {}
+    prev_prod_val = int(prev_tots.get("month_prod_total") or 0)
+    prev_sale_val = int(prev_tots.get("grand_total_sale") or 0)
+    prev_stock_val = int(prev_tots.get("total_stock") or 0)
+
+    ws.cell(r_sum, 4, curr_period_label).font = font_bold
+    ws.cell(r_sum, 4).alignment = al_center
+
+    ws.cell(r_sum + 1, 4, "PRODUCTION ").font = font_bold
+    ws.cell(r_sum + 1, 4).alignment = al_center
+    ws.cell(r_sum + 1, 4).border = Border(left=med_side, right=thin_side, top=med_side, bottom=thin_side)
+    ws.cell(r_sum + 1, 5, f"=N{totals_row}").font = font_bold
+    ws.cell(r_sum + 1, 5).fill = fill_green
+    ws.cell(r_sum + 1, 5).alignment = al_right
+    ws.cell(r_sum + 1, 5).number_format = NUM_FMT
+    ws.cell(r_sum + 1, 5).border = Border(left=thin_side, right=med_side, top=med_side, bottom=thin_side)
+
+    ws.cell(r_sum + 2, 4, "SALE").font = font_bold
+    ws.cell(r_sum + 2, 4).alignment = al_center
+    ws.cell(r_sum + 2, 4).border = Border(left=med_side, right=thin_side, top=thin_side, bottom=thin_side)
+    ws.cell(r_sum + 2, 5, f"=Q{totals_row}+R{totals_row}" if rfm_sale_total else f"=Q{totals_row}").font = font_bold
+    ws.cell(r_sum + 2, 5).fill = fill_green
+    ws.cell(r_sum + 2, 5).alignment = al_right
+    ws.cell(r_sum + 2, 5).number_format = NUM_FMT
+    ws.cell(r_sum + 2, 5).border = Border(left=thin_side, right=med_side, top=thin_side, bottom=thin_side)
+
+    ws.cell(r_sum + 3, 4, "STOCK").font = font_bold
+    ws.cell(r_sum + 3, 4).alignment = al_center
+    ws.cell(r_sum + 3, 4).border = Border(left=med_side, right=thin_side, top=thin_side, bottom=med_side)
+    ws.cell(r_sum + 3, 5, f"=U{totals_row}").font = font_bold
+    ws.cell(r_sum + 3, 5).fill = fill_green
+    ws.cell(r_sum + 3, 5).alignment = al_right
+    ws.cell(r_sum + 3, 5).number_format = NUM_FMT
+    ws.cell(r_sum + 3, 5).border = Border(left=thin_side, right=med_side, top=thin_side, bottom=med_side)
+
+    ws.cell(r_sum + 5, 4, prev_period_label).font = font_bold
+    ws.cell(r_sum + 5, 4).alignment = al_center
+
+    for off, lbl, val in [
+        (6, "PRODUCTION ", prev_prod_val),
+        (7, "SALE", prev_sale_val),
+        (8, "STOCK", prev_stock_val),
+    ]:
+        t_b = med_side if off == 6 else thin_side
+        b_b = med_side if off == 8 else thin_side
+        ws.cell(r_sum + off, 4, lbl).font = font_bold
+        ws.cell(r_sum + off, 4).alignment = al_center
+        ws.cell(r_sum + off, 4).border = Border(left=med_side, right=thin_side, top=t_b, bottom=b_b)
+        ws.cell(r_sum + off, 5, val).font = font_bold
+        ws.cell(r_sum + off, 5).fill = fill_green
+        ws.cell(r_sum + off, 5).alignment = al_right
+        ws.cell(r_sum + off, 5).number_format = NUM_FMT
+        ws.cell(r_sum + off, 5).border = Border(left=thin_side, right=med_side, top=t_b, bottom=b_b)
+
+    # Right-hand FG Reconciliation Box (G..K, r_sum+1 .. r_sum+5)
+    ws.cell(r_sum + 1, 7).border = Border(left=med_side, top=med_side)
+    ws.cell(r_sum + 1, 8).border = Border(top=med_side)
+    ws.cell(r_sum + 1, 9, "Diff").font = font_sum_lbl
+    ws.cell(r_sum + 1, 9).alignment = al_right
+    ws.cell(r_sum + 1, 9).border = Border(top=med_side, right=med_side)
+    ws.cell(r_sum + 1, 11, "Diff").font = font_sum_lbl
+    ws.cell(r_sum + 1, 11).alignment = al_right
+    ws.cell(r_sum + 1, 11).border = Border(top=med_side, right=med_side)
+
+    for off, lbl, fml in [
+        (2, "OB FG", f"=E{r_sum + 8}"),
+        (3, "Production", f"=E{r_sum + 1}"),
+        (4, "Sales", f"=-E{r_sum + 2}"),
+    ]:
+        ws.cell(r_sum + off, 7, lbl).font = font_sum_lbl
+        ws.cell(r_sum + off, 7).alignment = al_left
+        ws.cell(r_sum + off, 7).border = Border(left=med_side)
+        c_val = ws.cell(r_sum + off, 8, fml)
+        c_val.font = font_sum_val
+        c_val.fill = fill_green
+        c_val.alignment = al_right
+        c_val.number_format = DIFF_FMT
+        ws.cell(r_sum + off, 9).border = Border(right=med_side)
+        ws.cell(r_sum + off, 11).border = Border(right=med_side)
+
+    ws.cell(r_sum + 5, 7, "CB FG").font = font_sum_lbl
+    ws.cell(r_sum + 5, 7).alignment = al_left
+    ws.cell(r_sum + 5, 7).border = Border(left=med_side, bottom=med_side)
+
+    c_cbfg = ws.cell(r_sum + 5, 8, f"=SUM(H{r_sum + 2}:H{r_sum + 4})")
+    c_cbfg.font = font_sum_lbl
+    c_cbfg.fill = fill_green
+    c_cbfg.alignment = al_right
+    c_cbfg.number_format = DIFF_FMT
+    c_cbfg.border = Border(bottom=med_side)
+
+    c_d1 = ws.cell(r_sum + 5, 9, f"=I{totals_row}+J{totals_row}-H{r_sum + 2}")
+    c_d1.font = font_sum_lbl
+    c_d1.fill = fill_blue
+    c_d1.alignment = al_right
+    c_d1.number_format = DIFF_FMT
+    c_d1.border = Border(right=med_side, bottom=med_side)
+
+    c_d2 = ws.cell(r_sum + 5, 11, f"=H{r_sum + 5}-U{totals_row}")
+    c_d2.font = font_sum_lbl
+    c_d2.fill = fill_blue
+    c_d2.alignment = al_right
+    c_d2.number_format = DIFF_FMT
+    c_d2.border = Border(right=med_side, bottom=med_side)
+
+    c_chk = ws.cell(r_sum + 8, 7, f"=E{r_sum + 8}+E{r_sum + 1}-E{r_sum + 2}-E{r_sum + 3}")
+    c_chk.font = font_red
+    c_chk.alignment = al_left
+    c_chk.number_format = NUM_FMT
+
+    # Clean column widths so text and numbers never truncate with ###
+    col_widths = {
+        "A": 3, "B": 8, "C": 10, "D": 24, "E": 9, "F": 12, "G": 24, "H": 15,
+        "I": 14, "J": 14, "K": 12, "L": 11, "M": 11, "N": 14,
+        "O": 12, "P": 11, "Q": 13, "R": 10, "S": 13, "T": 13, "U": 14,
+    }
+    for col_ltr, w in col_widths.items():
+        ws.column_dimensions[col_ltr].width = w
+
+    ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+
+    buf = BytesIO()
+    wb.save(buf)
+    today_str = datetime.date.today().strftime("%Y-%m-%d")
+    period_tag = selected_month if selected_month not in ("custom", "") else today_str
+    filename = f"Cycle_Tyre_Daily_Stock_{period_tag}.xlsx"
+
+    response = HttpResponse(
+        buf.getvalue(),
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     response["Cache-Control"] = "no-cache, no-store, must-revalidate"
     return response
 
