@@ -716,18 +716,20 @@ def production_summary(request):
         start_date = today.replace(day=1)
         end_date = today
 
-    # Find all distinct dates within date range from entries or manual entries
+    # Find all distinct dates within date range from entries, manual entries, or mixing entries
+    from rawmaterial.models import MixingEntry
     entry_dates = set(
         CycleTubeEntry.objects.filter(
             date__gte=start_date, date__lte=end_date, entry_type="production"
         ).exclude(bucket="rfm_stock").values_list("date", flat=True)
     )
-    manual_dates = set(
-        CycleTubeDailyManualEntry.objects.filter(
-            date__gte=start_date, date__lte=end_date
-        ).values_list("date", flat=True)
-    )
-    all_dates = sorted(list(entry_dates.union(manual_dates)), reverse=True)
+    manual_entries_map = {
+        m.date: m for m in CycleTubeDailyManualEntry.objects.filter(date__gte=start_date, date__lte=end_date)
+    }
+    mixing_dict = {
+        m.date: m for m in MixingEntry.objects.filter(date__gte=start_date, date__lte=end_date)
+    }
+    all_dates = sorted(list(entry_dates.union(set(manual_entries_map.keys())).union(set(mixing_dict.keys()))), reverse=True)
 
     summary_rows = []
     tot_pcs = 0
@@ -757,9 +759,20 @@ def production_summary(request):
             for e in prod_entries
         )
 
-        manual = CycleTubeDailyManualEntry.objects.filter(date=d).first()
+        manual = manual_entries_map.get(d)
         actual_wt_gross = manual.actual_wt_gross if manual else Decimal("0.00")
-        actual_mixing_compound = manual.actual_mixing_compound if manual else Decimal("0.00")
+        mix_row = mixing_dict.get(d)
+        if mix_row:
+            mixing_from_sheet = (
+                (mix_row.compound_cycle_tube or Decimal("0.00"))
+                + (mix_row.compound_moulding_tube or Decimal("0.00"))
+            )
+            actual_mixing_compound = mixing_from_sheet if mixing_from_sheet > 0 else (manual.actual_mixing_compound if manual else Decimal("0.00"))
+            if manual and mixing_from_sheet > 0 and manual.actual_mixing_compound != mixing_from_sheet:
+                manual.actual_mixing_compound = mixing_from_sheet
+                manual.save(update_fields=["actual_mixing_compound"])
+        else:
+            actual_mixing_compound = manual.actual_mixing_compound if manual else Decimal("0.00")
         valve_body_issued = manual.valve_body_issued if manual else Decimal("0.00")
         jali = manual.jali if manual else Decimal("0.00")
         die_wastage = manual.die_wastage if manual else Decimal("0.00")
@@ -773,6 +786,7 @@ def production_summary(request):
         actual_comp_net = actual_wt_gross - (pcs_dec * COMB_FACTOR)
         variance_comp = actual_comp_net - target_consmpt
         variance_mixing = actual_mixing_compound - target_consmpt
+        wastage_pct = round((float(total_tube_waste) * 100.0 / float(actual_mixing_compound)), 2) if actual_mixing_compound > 0 else 0.0
 
         row = {
             "date": str(d),
@@ -791,6 +805,7 @@ def production_summary(request):
             "die_wastage": round(die_wastage, 2),
             "tube_cutting": round(tube_cutting, 2),
             "total_tube_waste": round(total_tube_waste, 2),
+            "wastage_pct": wastage_pct,
             "manual_entry_id": manual.id if manual else None,
         }
         summary_rows.append(row)
@@ -811,6 +826,7 @@ def production_summary(request):
         tot_tube_cutting += tube_cutting
         tot_total_tube_waste += total_tube_waste
 
+    tot_wastage_pct = round((float(tot_total_tube_waste) * 100.0 / float(tot_actual_mixing)), 2) if tot_actual_mixing > 0 else 0.0
     totals = {
         "pcs": tot_pcs,
         "target_wt": round(tot_target_wt, 4),
@@ -827,6 +843,7 @@ def production_summary(request):
         "die_wastage": round(tot_die_wastage, 2),
         "tube_cutting": round(tot_tube_cutting, 2),
         "total_tube_waste": round(tot_total_tube_waste, 2),
+        "wastage_pct": tot_wastage_pct,
     }
 
     return Response(

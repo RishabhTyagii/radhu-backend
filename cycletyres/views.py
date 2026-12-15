@@ -1522,11 +1522,20 @@ def daily_summary(request):
 
     by_date = {}
     for e in prod_entries:
-        d = by_date.setdefault(e.date, {"production_pcs": 0, "theoretical_kg": Decimal("0.00")})
+        d = by_date.setdefault(e.date, {
+            "production_pcs": 0,
+            "first_grade_pcs": 0,
+            "second_grade_pcs": 0,
+            "rejected_grade_pcs": 0,
+            "theoretical_kg": Decimal("0.00"),
+        })
         curing_qty = e.all_curing if e.all_curing > 0 else e.quantity
         weight = e.tyre_item.weight or Decimal("0.00")
 
         d["production_pcs"] += curing_qty
+        d["first_grade_pcs"] += (e.first_grade or 0)
+        d["second_grade_pcs"] += (e.second_grade or 0)
+        d["rejected_grade_pcs"] += (e.rejected_grade or 0)
         d["theoretical_kg"] += Decimal(str(curing_qty)) * weight
 
     from rawmaterial.models import MixingEntry
@@ -1536,12 +1545,19 @@ def daily_summary(request):
 
     rows = []
     tot_prod_pcs, tot_pack_pcs = 0, 0
+    tot_first_pcs, tot_second_pcs, tot_rej_pcs = 0, 0, 0
     tot_theo_kg, tot_parchi_kg, tot_diff = Decimal("0.00"), Decimal("0.00"), Decimal("0.00")
     tot_theo_comp, tot_mixing_act, tot_var = Decimal("0.00"), Decimal("0.00"), Decimal("0.00")
     tot_chakka, tot_calander, tot_pack_w, tot_tar = Decimal("0.00"), Decimal("0.00"), Decimal("0.00"), Decimal("0.00")
 
     for d in all_dates:
-        stats = by_date.get(d, {"production_pcs": 0, "packing_pcs": 0, "theoretical_kg": Decimal("0.00")})
+        stats = by_date.get(d, {
+            "production_pcs": 0,
+            "first_grade_pcs": 0,
+            "second_grade_pcs": 0,
+            "rejected_grade_pcs": 0,
+            "theoretical_kg": Decimal("0.00"),
+        })
         manual = manual_entries.get(d)
 
         # Packing PCS is purely manual
@@ -1572,10 +1588,19 @@ def daily_summary(request):
         difference = parchi_kg - theoretical_kg
         theoretical_total_compound = theoretical_kg * COMPOUND_PERCENT
         variance = mixing_actual - theoretical_total_compound
+        prod_pcs = stats["production_pcs"]
+        first_pcs = stats["first_grade_pcs"]
+        first_grade_pct = round((first_pcs * 100.0 / prod_pcs), 2) if prod_pcs > 0 else 0.0
+        total_wastage_kg = chakka + calander + packing_w + tar
+        wastage_pct = round((float(total_wastage_kg) * 100.0 / float(mixing_actual)), 2) if mixing_actual > 0 else 0.0
 
         rows.append({
             "date": str(d),
-            "production_pcs": stats["production_pcs"],
+            "production_pcs": prod_pcs,
+            "first_grade_pcs": first_pcs,
+            "second_grade_pcs": stats["second_grade_pcs"],
+            "rejected_grade_pcs": stats["rejected_grade_pcs"],
+            "first_grade_pct": first_grade_pct,
             "packing_pcs": packing_pcs_val,
             "theoretical_kg": str(round(theoretical_kg, 2)),
             "parchi_kg": str(parchi_kg),
@@ -1588,9 +1613,14 @@ def daily_summary(request):
             "calander_bias_cutt": str(calander),
             "packing_wastage": str(packing_w),
             "tar": str(tar),
+            "total_wastage_kg": str(round(total_wastage_kg, 2)),
+            "wastage_pct": wastage_pct,
         })
 
-        tot_prod_pcs += stats["production_pcs"]
+        tot_prod_pcs += prod_pcs
+        tot_first_pcs += first_pcs
+        tot_second_pcs += stats["second_grade_pcs"]
+        tot_rej_pcs += stats["rejected_grade_pcs"]
         tot_pack_pcs += packing_pcs_val
         tot_theo_kg += theoretical_kg
         tot_parchi_kg += parchi_kg
@@ -1603,10 +1633,18 @@ def daily_summary(request):
         tot_pack_w += packing_w
         tot_tar += tar
 
+    tot_first_grade_pct = round((tot_first_pcs * 100.0 / tot_prod_pcs), 2) if tot_prod_pcs > 0 else 0.0
+    tot_wastage_kg = tot_chakka + tot_calander + tot_pack_w + tot_tar
+    tot_wastage_pct = round((float(tot_wastage_kg) * 100.0 / float(tot_mixing_act)), 2) if tot_mixing_act > 0 else 0.0
+
     return Response({
         "summary": rows,
         "totals": {
             "production_pcs": tot_prod_pcs,
+            "first_grade_pcs": tot_first_pcs,
+            "second_grade_pcs": tot_second_pcs,
+            "rejected_grade_pcs": tot_rej_pcs,
+            "first_grade_pct": tot_first_grade_pct,
             "packing_pcs": tot_pack_pcs,
             "theoretical_kg": str(round(tot_theo_kg, 2)),
             "parchi_kg": str(round(tot_parchi_kg, 2)),
@@ -1619,6 +1657,8 @@ def daily_summary(request):
             "calander_bias_cutt": str(round(tot_calander, 2)),
             "packing_wastage": str(round(tot_pack_w, 2)),
             "tar": str(round(tot_tar, 2)),
+            "total_wastage_kg": str(round(tot_wastage_kg, 2)),
+            "wastage_pct": tot_wastage_pct,
         },
         "start_date": str(start_date),
         "end_date": str(end_date),

@@ -1376,11 +1376,30 @@ def daily_summary(request):
                 "date": d,
                 "curing": 0,
                 "packing": 0,
+                "first_grade_pcs": 0,
+                "second_grade": 0,
+                "third_grade": 0,
+                "lose_tyre": 0,
                 "theoretical_kg": 0
             }
-        dates_data[d]["curing"] += entry.all_curing
-        dates_data[d]["packing"] += entry.quantity
-        dates_data[d]["theoretical_kg"] += float(entry.all_curing) * float(entry.tyre_item.weight)
+        curing_qty = entry.all_curing if (entry.all_curing or 0) > 0 else (entry.quantity or 0)
+        pt = entry.production_tyre or 0
+        sec = entry.second_grade or 0
+        thi = entry.third_grade or 0
+        rep = entry.repair or 0
+        if curing_qty > 0 and pt > 0 and abs(curing_qty - (pt + sec + thi)) <= max(rep, 5):
+            first_qty = pt
+        elif (entry.quantity or 0) > 0:
+            first_qty = entry.quantity
+        else:
+            first_qty = max(0, curing_qty - sec - thi - (entry.lose_tyre or 0))
+        dates_data[d]["curing"] += curing_qty
+        dates_data[d]["packing"] += (entry.quantity or 0)
+        dates_data[d]["first_grade_pcs"] += first_qty
+        dates_data[d]["second_grade"] += (entry.second_grade or 0)
+        dates_data[d]["third_grade"] += (entry.third_grade or 0)
+        dates_data[d]["lose_tyre"] += (entry.lose_tyre or 0)
+        dates_data[d]["theoretical_kg"] += float(curing_qty) * float(entry.tyre_item.weight or 0)
         
     manual_entries = DailyProductionManualEntry.objects.filter(date__gte=from_date, date__lte=to_date)
     manual_dict = {str(me.date): me for me in manual_entries}
@@ -1398,6 +1417,10 @@ def daily_summary(request):
             "date": d,
             "curing": 0,
             "packing": 0,
+            "first_grade_pcs": 0,
+            "second_grade": 0,
+            "third_grade": 0,
+            "lose_tyre": 0,
             "theoretical_kg": 0
         })
         me = manual_dict.get(d)
@@ -1432,17 +1455,28 @@ def daily_summary(request):
         theoretical_total_compound = theoretical_kg * COMPOUND_PERCENT
         variance = mixing_actual - theoretical_total_compound
         
+        curing_val = data["curing"]
+        first_grade_pcs = data["first_grade_pcs"]
+        first_grade_pct = round((first_grade_pcs * 100.0 / curing_val), 2) if curing_val > 0 else 0.0
+        wastage_pct = round((wastage * 100.0 / mixing_actual), 2) if mixing_actual > 0 else 0.0
+
         results.append({
             "date": d,
-            "curing": data["curing"],
+            "curing": curing_val,
             "packing": data["packing"],
+            "first_grade_pcs": first_grade_pcs,
+            "first_grade_pct": first_grade_pct,
+            "second_grade": data["second_grade"],
+            "third_grade": data["third_grade"],
+            "lose_tyre": data["lose_tyre"],
             "theoretical_kg": round(theoretical_kg, 2),
             "parchi_kg": round(parchi_kg, 2),
             "difference": round(difference, 2),
             "theoretical_compound": round(theoretical_total_compound, 2),
             "mixing_actual_compound": round(mixing_actual, 2),
             "variance": round(variance, 2),
-            "wastage": round(wastage, 2)
+            "wastage": round(wastage, 2),
+            "wastage_pct": wastage_pct,
         })
         
     return Response(results)

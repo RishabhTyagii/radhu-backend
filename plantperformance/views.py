@@ -103,9 +103,15 @@ def daily_plant_performance(request):
     ct_entries = (
         CycleTyreEntry.objects.filter(
             entry_type="production", date__range=[start_date, end_date]
-        ).select_related("tyre_item")
+        )
+        .exclude(bucket="rfm_stock")
+        .exclude(tyre_item__size__iexact="RFM")
+        .exclude(tyre_item__brand__icontains="Return From Market")
+        .select_related("tyre_item")
     )
     ct_curing_by_date = {}
+    ct_first_by_date = {}
+    ct_second_by_date = {}
     ct_theo_by_date = {}
     ct_rejection_by_date = {}
     for entry in ct_entries:
@@ -113,6 +119,8 @@ def daily_plant_performance(request):
         curing = entry.all_curing or entry.quantity or 0
         wt = float(entry.tyre_item.weight or 0) if entry.tyre_item else 0.0
         ct_curing_by_date[d] = ct_curing_by_date.get(d, 0) + curing
+        ct_first_by_date[d] = ct_first_by_date.get(d, 0) + (entry.first_grade or 0)
+        ct_second_by_date[d] = ct_second_by_date.get(d, 0) + (entry.second_grade or 0)
         ct_theo_by_date[d] = ct_theo_by_date.get(d, 0.0) + (curing * wt)
         ct_rejection_by_date[d] = ct_rejection_by_date.get(d, 0) + (entry.rejected_grade or 0)
 
@@ -125,16 +133,32 @@ def daily_plant_performance(request):
     at_entries = (
         DailyEntry.objects.filter(
             entry_type="production", date__range=[start_date, end_date]
-        ).select_related("tyre_item")
+        )
+        .exclude(bucket="rfm_ok_tyre")
+        .select_related("tyre_item")
     )
     at_curing_by_date = {}
+    at_first_by_date = {}
+    at_second_by_date = {}
     at_theo_by_date = {}
     at_rejection_by_date = {}
     for entry in at_entries:
         d = entry.date
         curing = entry.all_curing or entry.production_tyre or entry.quantity or 0
+        pt = entry.production_tyre or 0
+        sec = entry.second_grade or 0
+        thi = entry.third_grade or 0
+        rep = entry.repair or 0
+        if curing > 0 and pt > 0 and abs(curing - (pt + sec + thi)) <= max(rep, 5):
+            first_qty = pt
+        elif (entry.quantity or 0) > 0:
+            first_qty = entry.quantity
+        else:
+            first_qty = max(0, curing - sec - thi - (entry.lose_tyre or 0))
         wt = float(entry.tyre_item.weight or 0) if entry.tyre_item else 0.0
         at_curing_by_date[d] = at_curing_by_date.get(d, 0) + curing
+        at_first_by_date[d] = at_first_by_date.get(d, 0) + first_qty
+        at_second_by_date[d] = at_second_by_date.get(d, 0) + (entry.second_grade or 0)
         at_theo_by_date[d] = at_theo_by_date.get(d, 0.0) + (curing * wt)
         at_rejection_by_date[d] = at_rejection_by_date.get(d, 0) + (entry.third_grade or 0)
 
@@ -148,11 +172,17 @@ def daily_plant_performance(request):
         CycleTubeEntry.objects.filter(
             entry_type="production", date__range=[start_date, end_date]
         )
+        .exclude(bucket="rfm_stock")
+        .select_related("tube_item")
     )
     tube_prod_by_date = {}
+    tube_theo_by_date = {}
     for entry in tube_entries:
         d = entry.date
-        tube_prod_by_date[d] = tube_prod_by_date.get(d, 0) + (entry.quantity or 0)
+        qty = entry.quantity or 0
+        wt = float(entry.tube_item.weight or 0) if entry.tube_item else 0.0
+        tube_prod_by_date[d] = tube_prod_by_date.get(d, 0) + qty
+        tube_theo_by_date[d] = tube_theo_by_date.get(d, 0.0) + (qty * wt)
 
     # 8. Preload Cycle Tube manual entries
     tube_manual_entries = {
@@ -198,6 +228,33 @@ def daily_plant_performance(request):
         mix_actual = safe_float(mix_entry.compound_total) if mix_entry else 0.0
         mix_variation = safe_float(log.mixing_variation) if log else 0.0
         mix_final = round(mix_actual + mix_variation, 2)
+        if mix_entry:
+            mix_ct_kg = round(
+                safe_float(mix_entry.compound_ct)
+                + safe_float(mix_entry.compound_cc)
+                + safe_float(mix_entry.compound_crt)
+                + safe_float(mix_entry.compound_ncc)
+                + safe_float(mix_entry.compound_nct)
+                + safe_float(mix_entry.compound_nrt)
+                + safe_float(mix_entry.compound_tar),
+                2,
+            )
+            mix_at_kg = round(
+                safe_float(mix_entry.compound_auto_tyre)
+                + safe_float(mix_entry.compound_lcv_tyre)
+                + safe_float(mix_entry.compound_auto_calender)
+                + safe_float(mix_entry.compound_tractor),
+                2,
+            )
+            mix_tb_kg = round(
+                safe_float(mix_entry.compound_cycle_tube)
+                + safe_float(mix_entry.compound_moulding_tube),
+                2,
+            )
+        else:
+            mix_ct_kg = 0.0
+            mix_at_kg = 0.0
+            mix_tb_kg = 0.0
 
         # 4. PATTI & DAGHA CALENDER
         cal_mp, cal_ot, cal_ave = get_dept_attendance(day_att, DEPT_CALENDER)
@@ -266,7 +323,34 @@ def daily_plant_performance(request):
         tb_pck_avg_prod = safe_div(tb_pck_pack_prod, tb_pck_ave)
         tb_pck_avg_kg = safe_div(tb_pck_pack_kg, tb_pck_ave)
 
-        # 12. PLANT TOTALS
+        # 12. PLANT TOTALS, 1ST GRADE %, WEIGHT & WASTAGE
+        ct_cur_first_grade = ct_first_by_date.get(cur_date, 0)
+        ct_cur_first_grade_pct = safe_div(ct_cur_first_grade * 100, ct_cur_prod_num)
+        at_cur_first_grade = at_first_by_date.get(cur_date, 0)
+        at_cur_first_grade_pct = safe_div(at_cur_first_grade * 100, at_cur_prod_num)
+        factory_tyre_curing = ct_cur_prod_num + at_cur_prod_num
+        factory_first_grade = ct_cur_first_grade + at_cur_first_grade
+        factory_first_grade_pct = safe_div(factory_first_grade * 100, factory_tyre_curing)
+
+        ct_cur_theo_comp = round(ct_cur_theo_kg * 0.825, 2)
+        at_cur_theo_comp = round(at_cur_theo_kg * 0.877, 2)
+        tb_theo_wt = round(tube_theo_by_date.get(cur_date, 0.0), 2)
+        tb_theo_comp = round(max(0.0, tb_theo_wt - (tb_cur_prod_num * 0.015)), 2) if tb_cur_prod_num > 0 else 0.0
+        factory_theo_comp = round(ct_cur_theo_comp + at_cur_theo_comp + tb_theo_comp, 2)
+
+        factory_wt_actual = round(ct_cur_pack_kg + at_cur_pack_kg + tb_pck_pack_kg, 2)
+        factory_wt_theo = round(ct_cur_theo_kg + at_cur_theo_kg + tb_theo_wt, 2)
+
+        ct_wastage_kg = round(
+            (safe_float(ct_man.chakka) + safe_float(ct_man.calander_bias_cutt) + safe_float(ct_man.packing_wastage) + safe_float(ct_man.tar))
+            if ct_man else 0.0,
+            2,
+        )
+        at_wastage_kg = round(safe_float(at_man.wastage) if at_man else 0.0, 2)
+        tb_wastage_kg = tb_cur_wastage
+        factory_wastage_kg = round(ct_wastage_kg + at_wastage_kg + tb_wastage_kg, 2)
+        factory_wastage_pct = safe_div(factory_wastage_kg * 100, mix_actual)
+
         total_mp = (
             ws_mp + bo_mp + mix_mp + cal_mp + ct_bld_mp + ct_cur_mp +
             ct_pck_mp + at_bld_mp + at_cur_mp + tb_cur_mp + tb_pck_mp
@@ -291,6 +375,7 @@ def daily_plant_performance(request):
             # MIXING
             "mix_mp": mix_mp, "mix_ot": mix_ot, "mix_ave": mix_ave,
             "mix_actual": mix_actual, "mix_final": mix_final, "mix_variation": mix_variation,
+            "mix_ct_kg": mix_ct_kg, "mix_at_kg": mix_at_kg, "mix_tb_kg": mix_tb_kg,
             # CALENDER
             "cal_mp": cal_mp, "cal_ot": cal_ot, "cal_ave": cal_ave,
             "cal_prod_kg": cal_prod_kg, "cal_fab_scrap": cal_fab_scrap, "cal_com_scrap": cal_com_scrap,
@@ -300,8 +385,11 @@ def daily_plant_performance(request):
             # CT CURING
             "ct_cur_mp": ct_cur_mp, "ct_cur_ot": ct_cur_ot, "ct_cur_ave": ct_cur_ave,
             "ct_cur_prod_num": ct_cur_prod_num, "ct_cur_pack_num": ct_cur_pack_num,
+            "ct_cur_first_grade": ct_cur_first_grade, "ct_cur_first_grade_pct": ct_cur_first_grade_pct,
             "ct_cur_theo_kg": ct_cur_theo_kg, "ct_cur_pack_kg": ct_cur_pack_kg,
+            "ct_cur_theo_comp": ct_cur_theo_comp,
             "ct_cur_variation": ct_cur_variation, "ct_cur_rejection": ct_cur_rejection,
+            "ct_wastage_kg": ct_wastage_kg,
             "ct_cur_avg_prod": ct_cur_avg_prod, "ct_cur_avg_theo": ct_cur_avg_theo,
             "ct_cur_avg_pack_kg": ct_cur_avg_pack_kg,
             # CT PACKING
@@ -314,13 +402,17 @@ def daily_plant_performance(request):
             # AT CURING
             "at_cur_mp": at_cur_mp, "at_cur_ot": at_cur_ot, "at_cur_ave": at_cur_ave,
             "at_cur_prod_num": at_cur_prod_num, "at_cur_pack_num": at_cur_pack_num,
+            "at_cur_first_grade": at_cur_first_grade, "at_cur_first_grade_pct": at_cur_first_grade_pct,
             "at_cur_theo_kg": at_cur_theo_kg, "at_cur_pack_kg": at_cur_pack_kg,
+            "at_cur_theo_comp": at_cur_theo_comp,
             "at_cur_variation": at_cur_variation, "at_cur_rejection": at_cur_rejection,
+            "at_wastage_kg": at_wastage_kg,
             "at_cur_avg_prod": at_cur_avg_prod, "at_cur_avg_theo": at_cur_avg_theo,
             "at_cur_avg_pack_kg": at_cur_avg_pack_kg,
             # TUBE CURING
             "tb_cur_mp": tb_cur_mp, "tb_cur_ot": tb_cur_ot, "tb_cur_ave": tb_cur_ave,
             "tb_cur_prod_num": tb_cur_prod_num, "tb_cur_wastage": tb_cur_wastage,
+            "tb_theo_wt": tb_theo_wt, "tb_theo_comp": tb_theo_comp,
             "tb_cur_avg_prod": tb_cur_avg_prod,
             # TUBE PACKING
             "tb_pck_mp": tb_pck_mp, "tb_pck_ot": tb_pck_ot, "tb_pck_ave": tb_pck_ave,
@@ -328,6 +420,14 @@ def daily_plant_performance(request):
             "tb_pck_pack_kg": tb_pck_pack_kg, "tb_pck_avg_prod": tb_pck_avg_prod,
             "tb_pck_avg_kg": tb_pck_avg_kg,
             # TOTALS
+            "factory_tyre_curing": factory_tyre_curing,
+            "factory_first_grade": factory_first_grade,
+            "factory_first_grade_pct": factory_first_grade_pct,
+            "factory_theo_comp": factory_theo_comp,
+            "factory_wt_actual": factory_wt_actual,
+            "factory_wt_theo": factory_wt_theo,
+            "factory_wastage_kg": factory_wastage_kg,
+            "factory_wastage_pct": factory_wastage_pct,
             "total_mp": total_mp, "total_ot": total_ot, "total_ave": total_ave,
             "has_manual": bool(log),
         }
@@ -338,22 +438,42 @@ def daily_plant_performance(request):
     sum_keys = [
         "ws_mp", "ws_ot", "ws_ave", "bo_mp", "bo_ot", "bo_ave",
         "mix_mp", "mix_ot", "mix_ave", "mix_actual", "mix_final", "mix_variation",
+        "mix_ct_kg", "mix_at_kg", "mix_tb_kg",
         "cal_mp", "cal_ot", "cal_ave", "cal_prod_kg", "cal_fab_scrap", "cal_com_scrap",
         "ct_bld_mp", "ct_bld_ot", "ct_bld_ave", "ct_bld_prod_kg", "ct_bld_fab_scrap",
         "ct_cur_mp", "ct_cur_ot", "ct_cur_ave", "ct_cur_prod_num", "ct_cur_pack_num",
-        "ct_cur_theo_kg", "ct_cur_pack_kg", "ct_cur_variation", "ct_cur_rejection",
+        "ct_cur_first_grade", "ct_cur_theo_kg", "ct_cur_pack_kg", "ct_cur_theo_comp",
+        "ct_cur_variation", "ct_cur_rejection", "ct_wastage_kg",
         "ct_pck_mp", "ct_pck_ot", "ct_pck_ave", "ct_pck_prod_num", "ct_pck_prod_kg",
         "at_bld_mp", "at_bld_ot", "at_bld_ave", "at_bld_prod_num", "at_bld_fab_scrap",
         "at_cur_mp", "at_cur_ot", "at_cur_ave", "at_cur_prod_num", "at_cur_pack_num",
-        "at_cur_theo_kg", "at_cur_pack_kg", "at_cur_variation", "at_cur_rejection",
+        "at_cur_first_grade", "at_cur_theo_kg", "at_cur_pack_kg", "at_cur_theo_comp",
+        "at_cur_variation", "at_cur_rejection", "at_wastage_kg",
         "tb_cur_mp", "tb_cur_ot", "tb_cur_ave", "tb_cur_prod_num", "tb_cur_wastage",
+        "tb_theo_wt", "tb_theo_comp",
         "tb_pck_mp", "tb_pck_ot", "tb_pck_ave", "tb_pck_cur_prod", "tb_pck_pack_prod",
-        "tb_pck_pack_kg", "total_mp", "total_ot", "total_ave",
+        "tb_pck_pack_kg",
+        "factory_tyre_curing", "factory_first_grade", "factory_theo_comp",
+        "factory_wt_actual", "factory_wt_theo", "factory_wastage_kg",
+        "total_mp", "total_ot", "total_ave",
     ]
     for k in sum_keys:
         summary_totals[k] = round(sum(r[k] for r in rows), 2)
 
-    # Calculate overall averages
+    # Calculate overall averages & monthly percentages
+    summary_totals["ct_cur_first_grade_pct"] = safe_div(summary_totals["ct_cur_first_grade"] * 100, summary_totals["ct_cur_prod_num"])
+    summary_totals["at_cur_first_grade_pct"] = safe_div(summary_totals["at_cur_first_grade"] * 100, summary_totals["at_cur_prod_num"])
+    summary_totals["factory_first_grade_pct"] = safe_div(summary_totals["factory_first_grade"] * 100, summary_totals["factory_tyre_curing"])
+    summary_totals["ct_wastage_pct"] = safe_div(summary_totals["ct_wastage_kg"] * 100, summary_totals["mix_ct_kg"])
+    summary_totals["at_wastage_pct"] = safe_div(summary_totals["at_wastage_kg"] * 100, summary_totals["mix_at_kg"])
+    summary_totals["tb_wastage_pct"] = safe_div(summary_totals["tb_cur_wastage"] * 100, summary_totals["mix_tb_kg"])
+    summary_totals["factory_wastage_pct"] = safe_div(summary_totals["factory_wastage_kg"] * 100, summary_totals["mix_actual"])
+    summary_totals["fab_cal_scrap_kg"] = round(
+        summary_totals["cal_fab_scrap"] + summary_totals["cal_com_scrap"] + summary_totals["at_bld_fab_scrap"],
+        2,
+    )
+    summary_totals["fab_cal_scrap_pct"] = safe_div(summary_totals["fab_cal_scrap_kg"] * 100, summary_totals["mix_actual"])
+    summary_totals["factory_wt_diff"] = round(summary_totals["factory_wt_actual"] - summary_totals["factory_wt_theo"], 2)
     summary_totals["ct_cur_avg_prod"] = safe_div(summary_totals["ct_cur_prod_num"], summary_totals["ct_cur_ave"])
     summary_totals["ct_cur_avg_theo"] = safe_div(summary_totals["ct_cur_theo_kg"], summary_totals["ct_cur_ave"])
     summary_totals["ct_cur_avg_pack_kg"] = safe_div(summary_totals["ct_cur_pack_kg"], summary_totals["ct_cur_ave"])
@@ -576,6 +696,8 @@ def plant_advanced_analytics(request):
         "auto_tyre_curing": mom_delta(c_tot.get("at_cur_prod_num"), p_tot.get("at_cur_prod_num"), 0),
         "tube_curing": mom_delta(c_tot.get("tb_cur_prod_num"), p_tot.get("tb_cur_prod_num"), 0),
         "mixing_output_kg": mom_delta(c_tot.get("mix_final"), p_tot.get("mix_final"), 2),
+        "factory_wt_actual_kg": mom_delta(c_tot.get("factory_wt_actual"), p_tot.get("factory_wt_actual"), 2),
+        "factory_wastage_pct": mom_delta(c_tot.get("factory_wastage_pct"), p_tot.get("factory_wastage_pct"), 2),
         "total_manpower": mom_delta(c_tot.get("total_mp"), p_tot.get("total_mp"), 0),
         "total_overtime_hrs": mom_delta(c_tot.get("total_ot"), p_tot.get("total_ot"), 1),
         "calender_prod_kg": mom_delta(c_tot.get("cal_prod_kg"), p_tot.get("cal_prod_kg"), 2),
@@ -584,20 +706,41 @@ def plant_advanced_analytics(request):
     # 2. Plant Intelligence Summaries
     ct_curing = c_tot.get("ct_cur_prod_num", 0) or 0
     ct_packed = c_tot.get("ct_pck_prod_num", 0) or 0
-    ct_rejection = c_tot.get("ct_cur_tot_rej", 0) or 0
+    ct_first_grade = c_tot.get("ct_cur_first_grade", 0) or 0
+    ct_first_grade_pct = c_tot.get("ct_cur_first_grade_pct", 0) or 0
+    ct_rejection = c_tot.get("ct_cur_rejection", 0) or 0
     ct_rej_rate = safe_div(ct_rejection * 100, ct_curing)
     ct_packing_efficiency = safe_div(ct_packed * 100, ct_curing)
+    ct_wt_actual = c_tot.get("ct_cur_pack_kg", 0) or 0
+    ct_wt_theo = c_tot.get("ct_cur_theo_kg", 0) or 0
+    ct_comp_actual = c_tot.get("mix_ct_kg", 0) or 0
+    ct_comp_theo = c_tot.get("ct_cur_theo_comp", 0) or 0
+    ct_wastage_kg = c_tot.get("ct_wastage_kg", 0) or 0
+    ct_wastage_pct = c_tot.get("ct_wastage_pct", 0) or 0
 
     at_curing = c_tot.get("at_cur_prod_num", 0) or 0
     at_building = c_tot.get("at_bld_prod_num", 0) or 0
-    at_rejection = c_tot.get("at_cur_tot_rej", 0) or 0
+    at_first_grade = c_tot.get("at_cur_first_grade", 0) or 0
+    at_first_grade_pct = c_tot.get("at_cur_first_grade_pct", 0) or 0
+    at_rejection = c_tot.get("at_cur_rejection", 0) or 0
     at_rej_rate = safe_div(at_rejection * 100, at_curing)
     at_build_cure_gap = at_curing - at_building
+    at_wt_actual = c_tot.get("at_cur_pack_kg", 0) or 0
+    at_wt_theo = c_tot.get("at_cur_theo_kg", 0) or 0
+    at_comp_actual = c_tot.get("mix_at_kg", 0) or 0
+    at_comp_theo = c_tot.get("at_cur_theo_comp", 0) or 0
+    at_wastage_kg = c_tot.get("at_wastage_kg", 0) or 0
+    at_wastage_pct = c_tot.get("at_wastage_pct", 0) or 0
 
     tube_curing = c_tot.get("tb_cur_prod_num", 0) or 0
     tube_packed = c_tot.get("tb_pck_pack_prod", 0) or 0
-    tube_scrap = c_tot.get("tb_pck_scrap", 0) or 0
+    tube_scrap = c_tot.get("tb_cur_wastage", 0) or 0
     tube_packing_efficiency = safe_div(tube_packed * 100, tube_curing)
+    tb_wt_actual = c_tot.get("tb_pck_pack_kg", 0) or 0
+    tb_wt_theo = c_tot.get("tb_theo_wt", 0) or 0
+    tb_comp_actual = c_tot.get("mix_tb_kg", 0) or 0
+    tb_comp_theo = c_tot.get("tb_theo_comp", 0) or 0
+    tb_wastage_pct = c_tot.get("tb_wastage_pct", 0) or 0
 
     mix_final = c_tot.get("mix_final", 0) or 0
     mix_actual = c_tot.get("mix_actual", 0) or 0
@@ -605,35 +748,131 @@ def plant_advanced_analytics(request):
     cal_fab_scrap = c_tot.get("cal_fab_scrap", 0) or 0
     cal_com_scrap = c_tot.get("cal_com_scrap", 0) or 0
     at_fab_scrap = c_tot.get("at_bld_fab_scrap", 0) or 0
-    total_scrap_kg = cal_fab_scrap + cal_com_scrap + at_fab_scrap + tube_scrap
 
-    ct_theo = c_tot.get("ct_cur_theo_con", 0) or 0
-    at_theo = c_tot.get("at_cur_theo_con", 0) or 0
-    total_theo_compound = ct_theo + at_theo
-    compound_buffer_kg = mix_final - total_theo_compound
+    factory_wastage_kg = c_tot.get("factory_wastage_kg", 0) or 0
+    factory_wastage_pct = c_tot.get("factory_wastage_pct", 0) or 0
+    fab_cal_scrap_kg = c_tot.get("fab_cal_scrap_kg", 0) or 0
+    fab_cal_scrap_pct = c_tot.get("fab_cal_scrap_pct", 0) or 0
+    total_scrap_kg = round(factory_wastage_kg + fab_cal_scrap_kg, 2)
+
+    total_theo_compound = c_tot.get("factory_theo_comp", 0) or round(ct_comp_theo + at_comp_theo + tb_comp_theo, 2)
+    compound_buffer_kg = round(mix_final - total_theo_compound, 2)
+
+    factory_wt_actual = c_tot.get("factory_wt_actual", 0) or 0
+    factory_wt_theo = c_tot.get("factory_wt_theo", 0) or 0
+    factory_wt_diff = c_tot.get("factory_wt_diff", 0) or 0
+
+    factory_totals = {
+        "total_curing_tyres": ct_curing + at_curing,
+        "total_first_grade_tyres": c_tot.get("factory_first_grade", 0) or 0,
+        "first_grade_pct": c_tot.get("factory_first_grade_pct", 0) or 0,
+        "total_compound_actual_kg": mix_actual,
+        "total_compound_final_kg": mix_final,
+        "total_compound_theo_kg": total_theo_compound,
+        "compound_variance_kg": compound_buffer_kg,
+        "total_weight_actual_kg": factory_wt_actual,
+        "total_weight_theo_kg": factory_wt_theo,
+        "weight_diff_kg": factory_wt_diff,
+        "process_wastage_kg": factory_wastage_kg,
+        "process_wastage_pct": factory_wastage_pct,
+        "fabric_cal_scrap_kg": fab_cal_scrap_kg,
+        "fabric_cal_scrap_pct": fab_cal_scrap_pct,
+        "all_in_scrap_kg": total_scrap_kg,
+        "all_in_scrap_pct": safe_div(total_scrap_kg * 100, mix_actual),
+    }
+
+    division_summary = [
+        {
+            "key": "cycle_tyre",
+            "name": "Cycle Tyre",
+            "curing_pcs": ct_curing,
+            "first_grade_pcs": ct_first_grade,
+            "first_grade_pct": ct_first_grade_pct,
+            "weight_actual_kg": ct_wt_actual,
+            "weight_theo_kg": ct_wt_theo,
+            "weight_diff_kg": round(ct_wt_actual - ct_wt_theo, 2),
+            "compound_actual_kg": ct_comp_actual,
+            "compound_theo_kg": ct_comp_theo,
+            "compound_variance_kg": round(ct_comp_actual - ct_comp_theo, 2),
+            "wastage_kg": ct_wastage_kg,
+            "wastage_pct": ct_wastage_pct,
+        },
+        {
+            "key": "auto_tyre",
+            "name": "Auto Tyre",
+            "curing_pcs": at_curing,
+            "first_grade_pcs": at_first_grade,
+            "first_grade_pct": at_first_grade_pct,
+            "weight_actual_kg": at_wt_actual,
+            "weight_theo_kg": at_wt_theo,
+            "weight_diff_kg": round(at_wt_actual - at_wt_theo, 2),
+            "compound_actual_kg": at_comp_actual,
+            "compound_theo_kg": at_comp_theo,
+            "compound_variance_kg": round(at_comp_actual - at_comp_theo, 2),
+            "wastage_kg": at_wastage_kg,
+            "wastage_pct": at_wastage_pct,
+            "fabric_scrap_kg": at_fab_scrap,
+        },
+        {
+            "key": "cycle_tube",
+            "name": "Cycle Tube",
+            "curing_pcs": tube_curing,
+            "first_grade_pcs": None,
+            "first_grade_pct": None,
+            "weight_actual_kg": tb_wt_actual,
+            "weight_theo_kg": tb_wt_theo,
+            "weight_diff_kg": round(tb_wt_actual - tb_wt_theo, 2),
+            "compound_actual_kg": tb_comp_actual,
+            "compound_theo_kg": tb_comp_theo,
+            "compound_variance_kg": round(tb_comp_actual - tb_comp_theo, 2),
+            "wastage_kg": tube_scrap,
+            "wastage_pct": tb_wastage_pct,
+        },
+    ]
 
     plant_summaries = {
         "cycle_tyre": {
             "curing_total": ct_curing,
+            "first_grade_total": ct_first_grade,
+            "first_grade_pct": ct_first_grade_pct,
             "packing_total": ct_packed,
             "rejection_total": ct_rejection,
             "rejection_rate_pct": ct_rej_rate,
             "packing_efficiency_pct": ct_packing_efficiency,
             "wip_accumulation": max(0, ct_curing - ct_packed),
+            "weight_actual_kg": ct_wt_actual,
+            "weight_theo_kg": ct_wt_theo,
+            "compound_actual_kg": ct_comp_actual,
+            "compound_theo_kg": ct_comp_theo,
+            "wastage_kg": ct_wastage_kg,
+            "wastage_pct": ct_wastage_pct,
             "avg_output_per_worker": c_tot.get("ct_cur_avg_prod", 0),
         },
         "auto_tyre": {
             "curing_total": at_curing,
+            "first_grade_total": at_first_grade,
+            "first_grade_pct": at_first_grade_pct,
             "building_total": at_building,
             "rejection_total": at_rejection,
             "rejection_rate_pct": at_rej_rate,
             "building_curing_gap": at_build_cure_gap,
+            "weight_actual_kg": at_wt_actual,
+            "weight_theo_kg": at_wt_theo,
+            "compound_actual_kg": at_comp_actual,
+            "compound_theo_kg": at_comp_theo,
+            "wastage_kg": at_wastage_kg,
+            "wastage_pct": at_wastage_pct,
             "avg_output_per_worker": c_tot.get("at_cur_avg_prod", 0),
         },
         "cycle_tube": {
             "curing_total": tube_curing,
             "packing_total": tube_packed,
             "scrap_total_kg": tube_scrap,
+            "wastage_pct": tb_wastage_pct,
+            "weight_actual_kg": tb_wt_actual,
+            "weight_theo_kg": tb_wt_theo,
+            "compound_actual_kg": tb_comp_actual,
+            "compound_theo_kg": tb_comp_theo,
             "packing_efficiency_pct": tube_packing_efficiency,
             "avg_output_per_worker": c_tot.get("tb_cur_avg_prod", 0),
         },
@@ -641,10 +880,14 @@ def plant_advanced_analytics(request):
             "final_compound_kg": mix_final,
             "actual_mixed_kg": mix_actual,
             "mixing_variation_kg": mix_variation,
+            "process_wastage_kg": factory_wastage_kg,
+            "process_wastage_pct": factory_wastage_pct,
+            "fabric_cal_scrap_kg": fab_cal_scrap_kg,
+            "fabric_cal_scrap_pct": fab_cal_scrap_pct,
             "total_scrap_kg": total_scrap_kg,
             "theoretical_demand_kg": total_theo_compound,
             "buffer_generated_kg": compound_buffer_kg,
-            "scrap_rate_pct": safe_div(total_scrap_kg * 100, mix_final),
+            "scrap_rate_pct": factory_wastage_pct,
         },
     }
 
@@ -665,9 +908,22 @@ def plant_advanced_analytics(request):
             "date": d_str,
             "day": r.get("day"),
             "cycle_tyre": ct_c,
+            "ct_first_grade": r.get("ct_cur_first_grade", 0) or 0,
+            "ct_first_grade_pct": r.get("ct_cur_first_grade_pct", 0) or 0,
             "auto_tyre": at_c,
+            "at_first_grade": r.get("at_cur_first_grade", 0) or 0,
+            "at_first_grade_pct": r.get("at_cur_first_grade_pct", 0) or 0,
+            "factory_first_grade": r.get("factory_first_grade", 0) or 0,
+            "factory_first_grade_pct": r.get("factory_first_grade_pct", 0) or 0,
             "tube": tb_c,
             "mixing_kg": m_kg,
+            "mix_ct_kg": r.get("mix_ct_kg", 0) or 0,
+            "mix_at_kg": r.get("mix_at_kg", 0) or 0,
+            "mix_tb_kg": r.get("mix_tb_kg", 0) or 0,
+            "factory_wt_actual": r.get("factory_wt_actual", 0) or 0,
+            "factory_wt_theo": r.get("factory_wt_theo", 0) or 0,
+            "factory_wastage_kg": r.get("factory_wastage_kg", 0) or 0,
+            "factory_wastage_pct": r.get("factory_wastage_pct", 0) or 0,
             "total_tyres": tot_tyres,
             "manpower": r.get("total_mp", 0),
             "ot_hours": r.get("total_ot", 0),
@@ -775,13 +1031,13 @@ def plant_advanced_analytics(request):
         "text": f"Plant achieved total tyre curing of {ct_curing + at_curing:,} pcs in {cur_res.get('month_name')} {year} compared to {p_tot.get('ct_cur_prod_num', 0) + p_tot.get('at_cur_prod_num', 0):,} pcs in {prev_month_str}.",
     })
 
-    if total_scrap_kg > 0:
+    if factory_wastage_kg > 0 or fab_cal_scrap_kg > 0:
         recommendations.append({
             "category": "Material Yield & Scrap Minimization",
             "badge": "Scrap Audit",
             "badge_color": "amber",
-            "headline": f"Total recorded plant scrap stands at {total_scrap_kg:,.1f} kg ({plant_summaries['mixing']['scrap_rate_pct']:.2f}% of mixing output).",
-            "text": f"Calender Fabric scrap contributed {cal_fab_scrap:,.1f} kg and Compound scrap {cal_com_scrap:,.1f} kg. Implement die edge trim calibration to reduce edge loss.",
+            "headline": f"Factory Process Wastage is {factory_wastage_pct:.2f}% ({factory_wastage_kg:,.1f} kg of {mix_actual:,.0f} kg mixed).",
+            "text": f"Division breakdown: Cycle Tyre {ct_wastage_kg:,.1f} kg ({ct_wastage_pct:.2f}%), Auto Tyre {at_wastage_kg:,.1f} kg ({at_wastage_pct:.2f}%), Cycle Tube {tube_scrap:,.1f} kg ({tb_wastage_pct:.2f}%). Separate Fabric/Calender Scrap: {fab_cal_scrap_kg:,.1f} kg ({fab_cal_scrap_pct:.2f}%).",
         })
 
     tot_ot = c_tot.get("total_ot", 0) or 0
@@ -803,6 +1059,8 @@ def plant_advanced_analytics(request):
         "year": year,
         "prev_month": prev_month_str,
         "mom_comparison": mom,
+        "division_summary": division_summary,
+        "factory_totals": factory_totals,
         "plant_summaries": plant_summaries,
         "daily_trends": daily_trends,
         "anomalies": anomalies,

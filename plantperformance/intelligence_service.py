@@ -117,15 +117,24 @@ def get_factory_intelligence_data(month_str=None, user=None):
     mix_agg = mix_cur.aggregate(
         compound_total=Sum('compound_total'),
         compound_ct=Sum('compound_ct'),
-        compound_auto_tyre=Sum('compound_auto_tyre'),
-        compound_cycle_tube=Sum('compound_cycle_tube'),
         compound_cc=Sum('compound_cc'),
+        compound_crt=Sum('compound_crt'),
+        compound_ncc=Sum('compound_ncc'),
+        compound_nct=Sum('compound_nct'),
+        compound_nrt=Sum('compound_nrt'),
+        compound_tar=Sum('compound_tar'),
+        compound_cycle_tube=Sum('compound_cycle_tube'),
+        compound_moulding_tube=Sum('compound_moulding_tube'),
+        compound_auto_tyre=Sum('compound_auto_tyre'),
+        compound_lcv_tyre=Sum('compound_lcv_tyre'),
+        compound_auto_calender=Sum('compound_auto_calender'),
+        compound_tractor=Sum('compound_tractor'),
         rubber_total=Sum('rubber_total'),
     )
     mix_total_kg = round(float(mix_agg['compound_total'] or 0.0), 2)
-    mix_ct_kg = round(float(mix_agg['compound_ct'] or 0.0), 2)
-    mix_at_kg = round(float(mix_agg['compound_auto_tyre'] or 0.0), 2)
-    mix_tube_kg = round(float(mix_agg['compound_cycle_tube'] or 0.0), 2)
+    mix_ct_kg = round(sum(float(mix_agg[k] or 0.0) for k in ('compound_ct', 'compound_cc', 'compound_crt', 'compound_ncc', 'compound_nct', 'compound_nrt', 'compound_tar')), 2)
+    mix_at_kg = round(sum(float(mix_agg[k] or 0.0) for k in ('compound_auto_tyre', 'compound_lcv_tyre', 'compound_auto_calender', 'compound_tractor')), 2)
+    mix_tube_kg = round(sum(float(mix_agg[k] or 0.0) for k in ('compound_cycle_tube', 'compound_moulding_tube')), 2)
     mix_cc_kg = round(float(mix_agg['compound_cc'] or 0.0), 2)
     mix_rubber_kg = round(float(mix_agg['rubber_total'] or 0.0), 2)
 
