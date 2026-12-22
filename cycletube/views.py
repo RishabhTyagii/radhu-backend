@@ -52,6 +52,24 @@ def _is_special_tube_item(item):
     )
 
 
+def classify_tube_grade(entry):
+    """
+    Classify a CycleTubeEntry production record into 1st / 2nd / 3rd grade:
+    - FT brand (or explicit tube_quality='second') -> 'second' (2nd grade)
+    - CROWN brand (or CTBRJ1 / Rejected) -> 'third' (3rd grade)
+    - All remaining JT / MLD items across brands -> 'first' (1st grade)
+    """
+    item = getattr(entry, "tube_item", None)
+    brand = (item.brand or "").strip().upper() if item else ""
+    sku = (item.sku or "").strip().upper() if item else ""
+    size = (item.size or "").strip().upper() if item else ""
+    if brand == "CROWN" or sku == "CTBRJ1" or "REJECTED" in size:
+        return "third"
+    if brand == "FT" or (getattr(entry, "tube_quality", "") or "").strip().lower() == "second":
+        return "second"
+    return "first"
+
+
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def dashboard(request):
@@ -721,7 +739,11 @@ def production_summary(request):
     entry_dates = set(
         CycleTubeEntry.objects.filter(
             date__gte=start_date, date__lte=end_date, entry_type="production"
-        ).exclude(bucket="rfm_stock").values_list("date", flat=True)
+        )
+        .exclude(bucket="rfm_stock")
+        .exclude(tube_item__sku="CTBRFM1")
+        .exclude(tube_item__size__iexact="RFM")
+        .values_list("date", flat=True)
     )
     manual_entries_map = {
         m.date: m for m in CycleTubeDailyManualEntry.objects.filter(date__gte=start_date, date__lte=end_date)
@@ -733,6 +755,9 @@ def production_summary(request):
 
     summary_rows = []
     tot_pcs = 0
+    tot_first_grade_pcs = 0
+    tot_second_grade_pcs = 0
+    tot_third_grade_pcs = 0
     tot_target_wt = Decimal("0.0000")
     tot_actual_wt_gross = Decimal("0.00")
     tot_actual_wt_net = Decimal("0.0000")
@@ -749,15 +774,31 @@ def production_summary(request):
     tot_total_tube_waste = Decimal("0.00")
 
     for d in all_dates:
-        prod_entries = CycleTubeEntry.objects.filter(
-            date=d, entry_type="production"
-        ).exclude(bucket="rfm_stock").select_related("tube_item")
-
-        pcs = sum(e.quantity for e in prod_entries)
-        target_wt = sum(
-            (e.tube_item.weight if e.tube_item else Decimal("0")) * Decimal(e.quantity)
-            for e in prod_entries
+        prod_entries = (
+            CycleTubeEntry.objects.filter(date=d, entry_type="production")
+            .exclude(bucket="rfm_stock")
+            .exclude(tube_item__sku="CTBRFM1")
+            .exclude(tube_item__size__iexact="RFM")
+            .select_related("tube_item")
         )
+
+        pcs = 0
+        first_grade_pcs = 0
+        second_grade_pcs = 0
+        third_grade_pcs = 0
+        target_wt = Decimal("0.0000")
+        for e in prod_entries:
+            q = e.quantity or 0
+            pcs += q
+            grade = classify_tube_grade(e)
+            if grade == "second":
+                second_grade_pcs += q
+            elif grade == "third":
+                third_grade_pcs += q
+            else:
+                first_grade_pcs += q
+            target_wt += (e.tube_item.weight if e.tube_item else Decimal("0")) * Decimal(q)
+        first_grade_pct = round((first_grade_pcs * 100.0 / pcs), 2) if pcs > 0 else 0.0
 
         manual = manual_entries_map.get(d)
         actual_wt_gross = manual.actual_wt_gross if manual else Decimal("0.00")
@@ -791,6 +832,10 @@ def production_summary(request):
         row = {
             "date": str(d),
             "pcs": pcs,
+            "first_grade_pcs": first_grade_pcs,
+            "second_grade_pcs": second_grade_pcs,
+            "third_grade_pcs": third_grade_pcs,
+            "first_grade_pct": first_grade_pct,
             "target_wt": round(target_wt, 4),
             "actual_wt_gross": round(actual_wt_gross, 2),
             "actual_wt_net": round(actual_wt_net, 4),
@@ -811,6 +856,9 @@ def production_summary(request):
         summary_rows.append(row)
 
         tot_pcs += pcs
+        tot_first_grade_pcs += first_grade_pcs
+        tot_second_grade_pcs += second_grade_pcs
+        tot_third_grade_pcs += third_grade_pcs
         tot_target_wt += target_wt
         tot_actual_wt_gross += actual_wt_gross
         tot_actual_wt_net += actual_wt_net
@@ -826,9 +874,14 @@ def production_summary(request):
         tot_tube_cutting += tube_cutting
         tot_total_tube_waste += total_tube_waste
 
+    tot_first_grade_pct = round((tot_first_grade_pcs * 100.0 / tot_pcs), 2) if tot_pcs > 0 else 0.0
     tot_wastage_pct = round((float(tot_total_tube_waste) * 100.0 / float(tot_actual_mixing)), 2) if tot_actual_mixing > 0 else 0.0
     totals = {
         "pcs": tot_pcs,
+        "first_grade_pcs": tot_first_grade_pcs,
+        "second_grade_pcs": tot_second_grade_pcs,
+        "third_grade_pcs": tot_third_grade_pcs,
+        "first_grade_pct": tot_first_grade_pct,
         "target_wt": round(tot_target_wt, 4),
         "actual_wt_gross": round(tot_actual_wt_gross, 2),
         "actual_wt_net": round(tot_actual_wt_net, 4),
