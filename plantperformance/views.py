@@ -1325,3 +1325,408 @@ def factory_intelligence_api(request):
         }
     }
     return Response(response_data)
+
+
+def _preload_plant_telemetry(start_date, end_date):
+    """Preload all division production, mixing, manual, and plant log data for a date range in 8 bulk queries."""
+    mixing_entries = {
+        m.date: m for m in MixingEntry.objects.filter(date__range=[start_date, end_date])
+    }
+
+    ct_entries = (
+        CycleTyreEntry.objects.filter(entry_type="production", date__range=[start_date, end_date])
+        .exclude(bucket="rfm_stock")
+        .exclude(tyre_item__size__iexact="RFM")
+        .exclude(tyre_item__brand__icontains="Return From Market")
+        .select_related("tyre_item")
+    )
+    ct_by_date = {}
+    for entry in ct_entries:
+        d = entry.date
+        row = ct_by_date.setdefault(d, {"curing": 0, "first": 0, "second": 0, "rejected": 0, "theo_kg": 0.0})
+        curing = entry.all_curing or entry.quantity or 0
+        wt = float(entry.tyre_item.weight or 0) if entry.tyre_item else 0.0
+        row["curing"] += curing
+        row["first"] += entry.first_grade or 0
+        row["second"] += entry.second_grade or 0
+        row["rejected"] += entry.rejected_grade or 0
+        row["theo_kg"] += curing * wt
+
+    ct_manual = {
+        m.date: m for m in CycleTyreDailyManualEntry.objects.filter(date__range=[start_date, end_date])
+    }
+
+    at_entries = (
+        DailyEntry.objects.filter(entry_type="production", date__range=[start_date, end_date])
+        .exclude(bucket="rfm_ok_tyre")
+        .select_related("tyre_item")
+    )
+    at_by_date = {}
+    for entry in at_entries:
+        d = entry.date
+        row = at_by_date.setdefault(d, {"curing": 0, "first": 0, "second": 0, "third": 0, "lose": 0, "theo_kg": 0.0})
+        curing = entry.all_curing or entry.production_tyre or entry.quantity or 0
+        pt = entry.production_tyre or 0
+        sec = entry.second_grade or 0
+        thi = entry.third_grade or 0
+        rep = entry.repair or 0
+        if curing > 0 and pt > 0 and abs(curing - (pt + sec + thi)) <= max(rep, 5):
+            first_qty = pt
+        elif (entry.quantity or 0) > 0:
+            first_qty = entry.quantity
+        else:
+            first_qty = max(0, curing - sec - thi - (entry.lose_tyre or 0))
+        wt = float(entry.tyre_item.weight or 0) if entry.tyre_item else 0.0
+        row["curing"] += curing
+        row["first"] += first_qty
+        row["second"] += sec
+        row["third"] += thi
+        row["lose"] += entry.lose_tyre or 0
+        row["theo_kg"] += curing * wt
+
+    at_manual = {
+        m.date: m for m in DailyProductionManualEntry.objects.filter(date__range=[start_date, end_date])
+    }
+
+    tb_entries = (
+        CycleTubeEntry.objects.filter(entry_type="production", date__range=[start_date, end_date])
+        .exclude(bucket="rfm_stock")
+        .exclude(tube_item__sku="CTBRFM1")
+        .exclude(tube_item__size__iexact="RFM")
+        .select_related("tube_item")
+    )
+    tb_by_date = {}
+    for entry in tb_entries:
+        d = entry.date
+        row = tb_by_date.setdefault(d, {"curing": 0, "first": 0, "second": 0, "third": 0, "theo_kg": 0.0})
+        qty = entry.quantity or 0
+        wt = float(entry.tube_item.weight or 0) if entry.tube_item else 0.0
+        grade = classify_tube_grade(entry)
+        row["curing"] += qty
+        if grade == "second":
+            row["second"] += qty
+        elif grade == "third":
+            row["third"] += qty
+        else:
+            row["first"] += qty
+        row["theo_kg"] += qty * wt
+
+    tb_manual = {
+        m.date: m for m in CycleTubeDailyManualEntry.objects.filter(date__range=[start_date, end_date])
+    }
+    perf_logs = {
+        l.date: l for l in PlantPerformanceDailyLog.objects.filter(date__range=[start_date, end_date])
+    }
+
+    return {
+        "mixing": mixing_entries,
+        "ct": ct_by_date,
+        "ct_man": ct_manual,
+        "at": at_by_date,
+        "at_man": at_manual,
+        "tb": tb_by_date,
+        "tb_man": tb_manual,
+        "logs": perf_logs,
+    }
+
+
+def _build_day_breakdown_bucket(cur_date, telemetry):
+    """Build normalized daily metrics for all 3 divisions and combined factory totals."""
+    mix_e = telemetry["mixing"].get(cur_date)
+    log = telemetry["logs"].get(cur_date)
+    ct_d = telemetry["ct"].get(cur_date, {})
+    ct_man = telemetry["ct_man"].get(cur_date)
+    at_d = telemetry["at"].get(cur_date, {})
+    at_man = telemetry["at_man"].get(cur_date)
+    tb_d = telemetry["tb"].get(cur_date, {})
+    tb_man = telemetry["tb_man"].get(cur_date)
+
+    # Mixing per division
+    if mix_e:
+        mix_ct = round(
+            safe_float(mix_e.compound_ct) + safe_float(mix_e.compound_cc) + safe_float(mix_e.compound_crt)
+            + safe_float(mix_e.compound_ncc) + safe_float(mix_e.compound_nct) + safe_float(mix_e.compound_nrt)
+            + safe_float(mix_e.compound_tar),
+            2,
+        )
+        mix_at = round(
+            safe_float(mix_e.compound_auto_tyre) + safe_float(mix_e.compound_lcv_tyre)
+            + safe_float(mix_e.compound_auto_calender) + safe_float(mix_e.compound_tractor),
+            2,
+        )
+        mix_tb = round(safe_float(mix_e.compound_cycle_tube) + safe_float(mix_e.compound_moulding_tube), 2)
+        mix_actual = round(safe_float(mix_e.compound_total), 2)
+    else:
+        mix_ct = mix_at = mix_tb = mix_actual = 0.0
+    mix_var = safe_float(log.mixing_variation) if log else 0.0
+    mix_final = round(mix_actual + mix_var, 2)
+
+    # Cycle Tyre
+    ct_cur = ct_d.get("curing", 0)
+    ct_first = ct_d.get("first", 0)
+    ct_sec = ct_d.get("second", 0)
+    ct_rej = ct_d.get("rejected", 0)
+    ct_pack = safe_int(ct_man.packing_pcs) if ct_man else 0
+    ct_wt_theo = round(ct_d.get("theo_kg", 0.0), 2)
+    ct_wt_act = safe_float(ct_man.parchi_kg) if ct_man else 0.0
+    ct_theo_comp = round(ct_wt_theo * 0.825, 2)
+    ct_waste = round(
+        (safe_float(ct_man.chakka) + safe_float(ct_man.calander_bias_cutt) + safe_float(ct_man.packing_wastage) + safe_float(ct_man.tar))
+        if ct_man else 0.0,
+        2,
+    )
+
+    # Auto Tyre
+    at_cur = at_d.get("curing", 0)
+    at_first = at_d.get("first", 0)
+    at_sec = at_d.get("second", 0)
+    at_third = at_d.get("third", 0)
+    at_lose = at_d.get("lose", 0)
+    at_bld = safe_int(log.auto_building_prod_num) if log else 0
+    at_wt_theo = round(at_d.get("theo_kg", 0.0), 2)
+    at_wt_act = safe_float(at_man.parchi_kg) if at_man else 0.0
+    at_theo_comp = round(at_wt_theo * 0.877, 2)
+    at_waste = round(safe_float(at_man.wastage) if at_man else 0.0, 2)
+    at_fab_scrap = round(safe_float(log.auto_building_fab_scrap) if log else 0.0, 2)
+
+    # Cycle Tube
+    tb_cur = tb_d.get("curing", 0)
+    tb_first = tb_d.get("first", 0)
+    tb_sec = tb_d.get("second", 0)
+    tb_third = tb_d.get("third", 0)
+    tb_wt_theo = round(tb_d.get("theo_kg", 0.0), 2)
+    tb_wt_act = round(safe_float(tb_man.actual_wt_gross) if tb_man else 0.0, 2)
+    tb_theo_comp = round(max(0.0, tb_wt_theo - (tb_cur * 0.015)), 2) if tb_cur > 0 else 0.0
+    tb_waste = round(safe_float(tb_man.total_tube_waste) if tb_man else 0.0, 2)
+
+    cal_fab_scrap = safe_float(log.calender_fab_scrap) if log else 0.0
+    cal_com_scrap = safe_float(log.calender_com_scrap) if log else 0.0
+    fab_cal_scrap = round(cal_fab_scrap + cal_com_scrap + at_fab_scrap, 2)
+
+    tot_cur = ct_cur + at_cur + tb_cur
+    tot_first = ct_first + at_first + tb_first
+    tot_sec = ct_sec + at_sec + tb_sec
+    tot_third_rej = ct_rej + at_third + at_lose + tb_third
+    tot_wt_act = round(ct_wt_act + at_wt_act + tb_wt_act, 2)
+    tot_wt_theo = round(ct_wt_theo + at_wt_theo + tb_wt_theo, 2)
+    tot_theo_comp = round(ct_theo_comp + at_theo_comp + tb_theo_comp, 2)
+    tot_waste = round(ct_waste + at_waste + tb_waste, 2)
+
+    is_active = (tot_cur > 0) or (mix_actual > 0) or (tot_wt_act > 0) or (tot_waste > 0)
+
+    return {
+        "date": cur_date.strftime("%Y-%m-%d"),
+        "day": cur_date.strftime("%a"),
+        "is_active": is_active,
+        "cycle_tyre": {
+            "curing": ct_cur, "packing": ct_pack, "first_grade": ct_first,
+            "second_grade": ct_sec, "rejected": ct_rej,
+            "first_grade_pct": safe_div(ct_first * 100, ct_cur),
+            "mix_kg": mix_ct, "theo_comp": ct_theo_comp,
+            "comp_var": round(mix_ct - ct_theo_comp, 2),
+            "wt_actual": ct_wt_act, "wt_theo": ct_wt_theo,
+            "wt_diff": round(ct_wt_act - ct_wt_theo, 2),
+            "wastage_kg": ct_waste, "wastage_pct": safe_div(ct_waste * 100, mix_ct),
+        },
+        "auto_tyre": {
+            "curing": at_cur, "packing": at_cur, "building": at_bld,
+            "first_grade": at_first, "second_grade": at_sec, "third_grade": at_third, "lose": at_lose,
+            "first_grade_pct": safe_div(at_first * 100, at_cur),
+            "mix_kg": mix_at, "theo_comp": at_theo_comp,
+            "comp_var": round(mix_at - at_theo_comp, 2),
+            "wt_actual": at_wt_act, "wt_theo": at_wt_theo,
+            "wt_diff": round(at_wt_act - at_wt_theo, 2),
+            "wastage_kg": at_waste, "wastage_pct": safe_div(at_waste * 100, mix_at),
+            "fab_scrap": at_fab_scrap,
+        },
+        "cycle_tube": {
+            "curing": tb_cur, "packing": tb_cur, "first_grade": tb_first,
+            "second_grade": tb_sec, "third_grade": tb_third,
+            "first_grade_pct": safe_div(tb_first * 100, tb_cur),
+            "mix_kg": mix_tb, "theo_comp": tb_theo_comp,
+            "comp_var": round(mix_tb - tb_theo_comp, 2),
+            "wt_actual": tb_wt_act, "wt_theo": tb_wt_theo,
+            "wt_diff": round(tb_wt_act - tb_wt_theo, 2),
+            "wastage_kg": tb_waste, "wastage_pct": safe_div(tb_waste * 100, mix_tb),
+        },
+        "factory_all": {
+            "curing": tot_cur, "packing": ct_pack + at_cur + tb_cur,
+            "first_grade": tot_first, "second_grade": tot_sec, "third_rej": tot_third_rej,
+            "first_grade_pct": safe_div(tot_first * 100, tot_cur),
+            "mix_kg": mix_actual, "mix_final": mix_final, "theo_comp": tot_theo_comp,
+            "comp_var": round(mix_actual - tot_theo_comp, 2),
+            "wt_actual": tot_wt_act, "wt_theo": tot_wt_theo,
+            "wt_diff": round(tot_wt_act - tot_wt_theo, 2),
+            "wastage_kg": tot_waste, "wastage_pct": safe_div(tot_waste * 100, mix_actual),
+            "fab_cal_scrap": fab_cal_scrap,
+        },
+    }
+
+
+def _aggregate_breakdown_buckets(day_buckets, meta=None):
+    """Roll up a list of daily breakdown buckets into a uniform weekly/monthly/totals summary."""
+    ct_sum = {"curing": 0, "packing": 0, "first_grade": 0, "second_grade": 0, "rejected": 0,
+              "mix_kg": 0.0, "theo_comp": 0.0, "wt_actual": 0.0, "wt_theo": 0.0, "wastage_kg": 0.0}
+    at_sum = {"curing": 0, "packing": 0, "building": 0, "first_grade": 0, "second_grade": 0,
+              "third_grade": 0, "lose": 0, "mix_kg": 0.0, "theo_comp": 0.0,
+              "wt_actual": 0.0, "wt_theo": 0.0, "wastage_kg": 0.0, "fab_scrap": 0.0}
+    tb_sum = {"curing": 0, "packing": 0, "first_grade": 0, "second_grade": 0, "third_grade": 0,
+              "mix_kg": 0.0, "theo_comp": 0.0, "wt_actual": 0.0, "wt_theo": 0.0, "wastage_kg": 0.0}
+    fa_sum = {"curing": 0, "packing": 0, "first_grade": 0, "second_grade": 0, "third_rej": 0,
+              "mix_kg": 0.0, "mix_final": 0.0, "theo_comp": 0.0, "wt_actual": 0.0,
+              "wt_theo": 0.0, "wastage_kg": 0.0, "fab_cal_scrap": 0.0}
+
+    active_days = 0
+    for d in day_buckets:
+        if d.get("is_active"):
+            active_days += 1
+        for k in ct_sum:
+            ct_sum[k] += d["cycle_tyre"][k]
+        for k in at_sum:
+            at_sum[k] += d["auto_tyre"][k]
+        for k in tb_sum:
+            tb_sum[k] += d["cycle_tube"][k]
+        for k in fa_sum:
+            fa_sum[k] += d["factory_all"][k]
+
+    def finalize_div(s, rej_key=None):
+        res = dict(s)
+        for fk in ("mix_kg", "mix_final", "theo_comp", "wt_actual", "wt_theo", "wastage_kg", "fab_scrap", "fab_cal_scrap"):
+            if fk in res:
+                res[fk] = round(res[fk], 2)
+        res["first_grade_pct"] = safe_div(res["first_grade"] * 100, res["curing"])
+        res["wastage_pct"] = safe_div(res["wastage_kg"] * 100, res["mix_kg"])
+        res["comp_var"] = round(res["mix_kg"] - res["theo_comp"], 2)
+        res["wt_diff"] = round(res["wt_actual"] - res["wt_theo"], 2)
+        res["avg_per_op_day"] = round(res["curing"] / active_days, 1) if active_days > 0 else 0.0
+        return res
+
+    out = {
+        **(meta or {}),
+        "days_count": len(day_buckets),
+        "active_days": active_days,
+        "cycle_tyre": finalize_div(ct_sum),
+        "auto_tyre": finalize_div(at_sum),
+        "cycle_tube": finalize_div(tb_sum),
+        "factory_all": finalize_div(fa_sum),
+    }
+    return out
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def plant_breakdown_api(request):
+    """
+    Unified Daily, Weekly & Monthly Breakdown API for all 3 divisions
+    (Cycle Tyre, Auto Tyre, Cycle Tube) and Combined Factory Totals.
+    """
+    month_str = request.query_params.get("month")
+    today = datetime.date.today()
+
+    if month_str:
+        try:
+            year, month = map(int, month_str.split("-"))
+        except ValueError:
+            year, month = today.year, today.month
+    else:
+        year, month = today.year, today.month
+
+    num_days = calendar.monthrange(year, month)[1]
+    sel_start = datetime.date(year, month, 1)
+    sel_end = datetime.date(year, month, num_days)
+
+    # Multi-month FY window: Apr of fiscal year up to max(sel_end, end of current month)
+    fy_start_year = year if month >= 4 else year - 1
+    fy_start = datetime.date(fy_start_year, 4, 1)
+    cur_month_end = datetime.date(today.year, today.month, calendar.monthrange(today.year, today.month)[1])
+    range_end = max(sel_end, cur_month_end)
+    range_start = min(fy_start, sel_start)
+
+    telemetry = _preload_plant_telemetry(range_start, range_end)
+
+    # Build daily breakdown for the selected month + weekly buckets (Mon-Sun clipped to month)
+    daily_rows = []
+    weeks_map = {}
+    for d_num in range(1, num_days + 1):
+        cur_dt = datetime.date(year, month, d_num)
+        bucket = _build_day_breakdown_bucket(cur_dt, telemetry)
+        daily_rows.append(bucket)
+
+        # Mon-Sun week index within selected month
+        first_monday_offset = sel_start.weekday()  # 0=Mon..6=Sun
+        wk_idx = ((d_num - 1 + first_monday_offset) // 7) + 1
+        weeks_map.setdefault(wk_idx, []).append(bucket)
+
+    weekly_rows = []
+    for wk_idx in sorted(weeks_map.keys()):
+        wk_days = weeks_map[wk_idx]
+        w_start = wk_days[0]["date"]
+        w_end = wk_days[-1]["date"]
+        d1 = datetime.datetime.strptime(w_start, "%Y-%m-%d").strftime("%d %b")
+        d2 = datetime.datetime.strptime(w_end, "%Y-%m-%d").strftime("%d %b")
+        lbl = f"Week {wk_idx} ({d1} – {d2})" if d1 != d2 else f"Week {wk_idx} ({d1})"
+        weekly_rows.append(
+            _aggregate_breakdown_buckets(
+                wk_days,
+                meta={"week_no": wk_idx, "label": lbl, "start_date": w_start, "end_date": w_end},
+            )
+        )
+
+    # Build monthly rows across [range_start .. range_end], filtering out empty pre-data months
+    monthly_all_raw = []
+    m_cur = range_start.replace(day=1)
+    while m_cur <= range_end:
+        m_days_cnt = calendar.monthrange(m_cur.year, m_cur.month)[1]
+        m_days = [
+            _build_day_breakdown_bucket(datetime.date(m_cur.year, m_cur.month, dd), telemetry)
+            for dd in range(1, m_days_cnt + 1)
+        ]
+        m_agg = _aggregate_breakdown_buckets(
+            m_days,
+            meta={
+                "month": f"{m_cur.year}-{m_cur.month:02d}",
+                "label": m_cur.strftime("%b %Y"),
+                "full_label": m_cur.strftime("%B %Y"),
+                "start_date": m_cur.strftime("%Y-%m-%d"),
+                "end_date": datetime.date(m_cur.year, m_cur.month, m_days_cnt).strftime("%Y-%m-%d"),
+            },
+        )
+        monthly_all_raw.append((m_agg, m_days))
+        if m_cur.month == 12:
+            m_cur = datetime.date(m_cur.year + 1, 1, 1)
+        else:
+            m_cur = datetime.date(m_cur.year, m_cur.month + 1, 1)
+
+    selected_month_key = f"{year}-{month:02d}"
+    monthly_rows = [
+        m_agg for m_agg, _ in monthly_all_raw
+        if m_agg["active_days"] > 0 or m_agg["month"] == selected_month_key
+    ]
+    monthly_days_all = [
+        d for m_agg, m_days in monthly_all_raw
+        if m_agg["active_days"] > 0 or m_agg["month"] == selected_month_key
+        for d in m_days
+    ]
+
+    month_totals = _aggregate_breakdown_buckets(
+        daily_rows,
+        meta={"month": selected_month_key, "label": f"{calendar.month_name[month]} {year}"},
+    )
+    monthly_grand_totals = _aggregate_breakdown_buckets(
+        monthly_days_all,
+        meta={"label": f"FY All Active Months ({len(monthly_rows)} mos)"},
+    )
+
+    return Response({
+        "status": "success",
+        "month": selected_month_key,
+        "month_name": calendar.month_name[month],
+        "year": year,
+        "selected_summary": month_totals,
+        "daily": daily_rows,
+        "daily_totals": month_totals,
+        "weekly": weekly_rows,
+        "weekly_totals": month_totals,
+        "monthly": monthly_rows,
+        "monthly_totals": monthly_grand_totals,
+    })
