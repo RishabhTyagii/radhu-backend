@@ -12,6 +12,25 @@ import openpyxl
 from .models import TyreItem, DailyEntry, DailyProductionManualEntry
 from .serializers import TyreItemSerializer, DailyEntrySerializer, DailyProductionManualEntrySerializer
 
+def _entry_first_grade(entry):
+    """Return A (1st grade) production qty for an entry, handling legacy pre-2026-11-24 rows."""
+    pt = entry.production_tyre or 0
+    sec = entry.second_grade or 0
+    thi = entry.third_grade or 0
+    lose = entry.lose_tyre or 0
+    rep = entry.repair or 0
+    curing_qty = entry.all_curing if (entry.all_curing or 0) > 0 else (entry.quantity or 0)
+    if entry.date and entry.date >= datetime.date(2026, 11, 24):
+        if pt > 0 or (entry.all_curing or 0) > 0:
+            return pt
+        return entry.quantity or 0
+    if curing_qty > 0 and pt > 0 and abs(curing_qty - (pt + sec + thi)) <= max(rep, 5):
+        return pt
+    if (entry.quantity or 0) > 0:
+        return entry.quantity
+    return max(0, curing_qty - sec - thi - lose)
+
+
 def _recalculate_auto_stocks():
     for item in TyreItem.objects.all():
         p1 = DailyEntry.objects.filter(tyre_item=item, entry_type="production", bucket="stock").aggregate(t=Sum("quantity"))["t"] or 0
@@ -90,7 +109,9 @@ def dashboard(request):
                 month_param = "all"
                 is_filtered_range = False
 
-    items = TyreItem.objects.filter(is_active=True)
+    items = TyreItem.objects.filter(is_active=True).exclude(
+        Q(sku__iexact="ATRJ1") | Q(sku__iexact="'ATRJ1") | Q(tyre__iexact="C GRADE")
+    )
     items_data = []
 
     tot_prev_first = 0
@@ -108,6 +129,15 @@ def dashboard(request):
     tot_closing_second = 0
     tot_closing_third = 0
     tot_total_closing = 0
+
+    prod_first_by_item = {}
+    prod_first_qs = DailyEntry.objects.filter(entry_type="production", bucket="stock").only(
+        "tyre_item_id", "date", "quantity", "all_curing", "production_tyre", "second_grade", "third_grade", "lose_tyre", "repair"
+    )
+    if is_filtered_range and filter_start and filter_end:
+        prod_first_qs = prod_first_qs.filter(date__gte=filter_start, date__lte=filter_end)
+    for pe in prod_first_qs:
+        prod_first_by_item[pe.tyre_item_id] = prod_first_by_item.get(pe.tyre_item_id, 0) + _entry_first_grade(pe)
 
     for item in items:
         if is_filtered_range and filter_start and filter_end:
@@ -182,10 +212,10 @@ def dashboard(request):
             rfm = item.rfm_ok_tyre
             total_closing = closing_first + closing_second + closing_third + rfm
 
-            prod_first = p1_range
+            prod_first = prod_first_by_item.get(item.id, 0)
             prod_second = p2_range
             prod_third = p3_range
-            prod_total = p1_range + p2_range + p3_range
+            prod_total = prod_first + prod_second + prod_third
 
             sale_first = s1_range
             sale_second = s2_range
@@ -198,7 +228,7 @@ def dashboard(request):
             prev_third = 0
 
             all_prod = DailyEntry.objects.filter(tyre_item=item, entry_type="production")
-            prod_first = all_prod.filter(bucket="stock").aggregate(t=Sum("quantity"))["t"] or 0
+            prod_first = prod_first_by_item.get(item.id, 0)
             prod_second = all_prod.aggregate(t=Sum("second_grade"))["t"] or 0
             prod_third = all_prod.aggregate(t=Sum("third_grade"))["t"] or 0
             prod_total = prod_first + prod_second + prod_third
@@ -274,13 +304,14 @@ def dashboard(request):
     for val in sorted(months_dict.keys(), reverse=True):
         available_months.append({"value": val, "label": months_dict[val]})
 
-    today_prod_all = DailyEntry.objects.filter(
-        entry_type="production", date=today
-    ).exclude(bucket="rfm_ok_tyre").aggregate(
-        q=Sum("quantity"), s=Sum("second_grade"), t=Sum("third_grade")
+    today_prod_entries = list(
+        DailyEntry.objects.filter(entry_type="production", date=today).exclude(bucket="rfm_ok_tyre")
     )
-    today_prod_count = (today_prod_all["q"] or 0) + (today_prod_all["s"] or 0) + (today_prod_all["t"] or 0)
-    today_disp_count = DailyEntry.objects.filter(entry_type="dispatch", date=today).aggregate(Sum("quantity"))["quantity__sum"] or 0
+    today_prod_first = sum(_entry_first_grade(e) for e in today_prod_entries if e.bucket == "stock")
+    today_prod_count = today_prod_first + sum((e.second_grade or 0) + (e.third_grade or 0) for e in today_prod_entries)
+    today_disp_count = DailyEntry.objects.filter(entry_type="dispatch", date=today).exclude(
+        Q(tyre_item__sku__iexact="ATRJ1") | Q(tyre_item__sku__iexact="'ATRJ1") | Q(tyre_item__tyre__iexact="C GRADE")
+    ).aggregate(Sum("quantity"))["quantity__sum"] or 0
     latest_entry_date = DailyEntry.objects.order_by("-date").values_list("date", flat=True).first()
     latest_dispatch_date = DailyEntry.objects.filter(entry_type="dispatch").order_by("-date").values_list("date", flat=True).first()
 
@@ -341,7 +372,9 @@ def add_tyre(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def tyres_list(request):
-    items = TyreItem.objects.filter(is_active=True)
+    items = TyreItem.objects.filter(is_active=True).exclude(
+        Q(sku__iexact="ATRJ1") | Q(sku__iexact="'ATRJ1") | Q(tyre__iexact="C GRADE")
+    )
     serializer = TyreItemSerializer(items, many=True)
     return Response(serializer.data)
 
@@ -604,7 +637,9 @@ def monthly_report(request):
     else:
         target_date = today.replace(day=1)
 
-    items = TyreItem.objects.filter(is_active=True)
+    items = TyreItem.objects.filter(is_active=True).exclude(
+        Q(sku__iexact="ATRJ1") | Q(sku__iexact="'ATRJ1") | Q(tyre__iexact="C GRADE")
+    )
     report_items = []
 
     total_curing = 0
@@ -666,7 +701,7 @@ def sku_sort_key(sku, fallback=""):
     """
     if not sku:
         return (1, 9999, str(fallback or "").upper())
-    sku_str = str(sku).strip().upper()
+    sku_str = str(sku).strip().lstrip("'").upper()
     m = re.match(r"^([A-Z]+)(\d+)(.*)$", sku_str)
     if m:
         prefix, num, suffix = m.groups()
@@ -1383,16 +1418,7 @@ def daily_summary(request):
                 "theoretical_kg": 0
             }
         curing_qty = entry.all_curing if (entry.all_curing or 0) > 0 else (entry.quantity or 0)
-        pt = entry.production_tyre or 0
-        sec = entry.second_grade or 0
-        thi = entry.third_grade or 0
-        rep = entry.repair or 0
-        if curing_qty > 0 and pt > 0 and abs(curing_qty - (pt + sec + thi)) <= max(rep, 5):
-            first_qty = pt
-        elif (entry.quantity or 0) > 0:
-            first_qty = entry.quantity
-        else:
-            first_qty = max(0, curing_qty - sec - thi - (entry.lose_tyre or 0))
+        first_qty = _entry_first_grade(entry)
         dates_data[d]["curing"] += curing_qty
         dates_data[d]["packing"] += (entry.quantity or 0)
         dates_data[d]["first_grade_pcs"] += first_qty
