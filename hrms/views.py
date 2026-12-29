@@ -556,56 +556,124 @@ def sync_all_cycletyre_entries():
     except Exception as err:
         print('Error in sync_all_cycletyre_entries:', err)
 
+def _compute_salary_metrics(emp, attendances, productions, bonus_amt=Decimal("0"), adv_amt=Decimal("0"), ded_amt=Decimal("0"), monthly_basis_days=26):
+    """
+    Compute salary & attendance metrics uniformly:
+    - Monthly: (basic_salary / 26) * (Present + 0.5*HalfDay + CL + EL + Holiday)
+    - Dihari (Daily Wages): (basic_salary / 30) * Active Days (Present + 0.5*HalfDay + extra Production days)
+    """
+    att_list = list(attendances)
+    prod_list = list(productions)
+
+    present_days = sum(1 for a in att_list if a.status == "Present")
+    half_days = sum(1 for a in att_list if a.status == "Half Day")
+    holiday_days = sum(1 for a in att_list if a.status == "Holiday")
+    cl_days = sum(1 for a in att_list if a.leave_type == "CL")
+    el_days = sum(1 for a in att_list if a.leave_type == "EL")
+    lop_days = sum(1 for a in att_list if a.leave_type == "LOP")
+    paid_leave_holiday = holiday_days + cl_days + el_days
+
+    worked_att_dates = {a.date for a in att_list if a.status in ("Present", "Half Day")}
+    prod_dates = {p.date for p in prod_list}
+    extra_prod_days = len(prod_dates - worked_att_dates)
+    active_days = (
+        Decimal(str(present_days))
+        + (Decimal(str(half_days)) * Decimal("0.5"))
+        + Decimal(str(extra_prod_days))
+    )
+    monthly_paid_days = (
+        Decimal(str(present_days + paid_leave_holiday))
+        + (Decimal(str(half_days)) * Decimal("0.5"))
+    )
+
+    salary_type = getattr(emp, "salary_type", "Monthly") or "Monthly"
+    monthly_salary = Decimal(str(emp.basic_salary or 0))
+    if salary_type == "Dihari":
+        basis_days = Decimal("30")
+        payable_days = active_days
+    else:
+        basis_days = Decimal(str(monthly_basis_days if monthly_basis_days > 0 else 26))
+        payable_days = monthly_paid_days
+
+    per_day_salary = (monthly_salary / basis_days) if (basis_days > 0 and monthly_salary > 0) else Decimal("0")
+    daily_wage_rate = round(per_day_salary, 2)
+    earned_basic = round(per_day_salary * payable_days, 2)
+
+    ot_hours = sum((Decimal(str(a.overtime_hours or 0)) for a in att_list), Decimal("0"))
+    ot_rate = Decimal(str(emp.overtime_rate or 0))
+    overtime_amt = round(ot_hours * ot_rate, 2)
+
+    prod_qty = sum((Decimal(str(p.quantity or 0)) for p in prod_list), Decimal("0"))
+    prod_amt = round(sum((Decimal(str(p.total_amount or 0)) for p in prod_list), Decimal("0")), 2)
+
+    dept_name = (emp.department.name if emp.department else "").lower()
+    incentive_amt = round(prod_amt * Decimal("0.1562"), 2) if "cycle press" in dept_name else Decimal("0")
+
+    bonus_amt = round(Decimal(str(bonus_amt or 0)), 2)
+    adv_amt = round(Decimal(str(adv_amt or 0)), 2)
+    ded_amt = round(Decimal(str(ded_amt or 0)), 2)
+
+    gross = round(earned_basic + prod_amt + incentive_amt + overtime_amt, 2)
+    pf_amt = round((gross * Decimal(str(emp.pf_percent or 0))) / Decimal("100"))
+    esi_amt = round((gross * Decimal(str(emp.esi_percent or 0))) / Decimal("100"))
+    net_salary = max(round((gross + bonus_amt) - (adv_amt + ded_amt + pf_amt + esi_amt)), Decimal("0"))
+
+    return {
+        "salary_type": salary_type,
+        "basis_days": int(basis_days),
+        "monthly_salary": monthly_salary,
+        "daily_wage_rate": daily_wage_rate,
+        "present_days": present_days,
+        "half_days": half_days,
+        "holiday_days": holiday_days,
+        "cl_days": cl_days,
+        "el_days": el_days,
+        "lop_days": lop_days,
+        "paid_leave_holiday": paid_leave_holiday,
+        "active_days": active_days,
+        "payable_days": payable_days,
+        "earned_basic": earned_basic,
+        "ot_hours": ot_hours,
+        "ot_rate": ot_rate,
+        "overtime_amt": overtime_amt,
+        "prod_qty": prod_qty,
+        "prod_amt": prod_amt,
+        "incentive_amt": incentive_amt,
+        "bonus_amt": bonus_amt,
+        "adv_amt": adv_amt,
+        "ded_amt": ded_amt,
+        "pf_amt": pf_amt,
+        "esi_amt": esi_amt,
+        "net_salary": net_salary,
+    }
+
+
 def recalculate_employee_salaries(emp):
     try:
         months = Production.objects.filter(employee=emp).values_list('date__year', 'date__month').distinct()
         for year, month in months:
             attendances = Attendance.objects.filter(employee=emp, date__year=year, date__month=month)
-            present_days = attendances.filter(status='Present').count()
-            half_days = attendances.filter(status='Half Day').count()
-            holiday_days = attendances.filter(status='Holiday').count()
-            cl_days = attendances.filter(leave_type='CL').count()
-            el_days = attendances.filter(leave_type='EL').count()
-            total_worked_days = (Decimal(str(present_days)) + Decimal(str(holiday_days)) + Decimal(str(cl_days)) + Decimal(str(el_days)) + (Decimal(str(half_days)) * Decimal('0.5')))
-            total_ot_hours = attendances.aggregate(tot=Sum('overtime_hours'))['tot'] or Decimal('0')
-            overtime_amt = total_ot_hours * (emp.overtime_rate or Decimal('0'))
-            
-            basis_days = 26
-            _, days_in_month = monthrange(year, month)
-            per_day_salary = emp.basic_salary / Decimal(str(basis_days)) if (basis_days > 0 and emp.basic_salary > 0) else Decimal('0')
-            earned_basic = per_day_salary * total_worked_days
-            
-            prod_amt = Production.objects.filter(employee=emp, date__year=year, date__month=month).aggregate(tot=Sum('total_amount'))['tot'] or Decimal('0')
-            
-            dept_name = (emp.department.name if emp.department else '').lower()
-            incentive_amt = round(prod_amt * Decimal('0.1562'), 2) if 'cycle press' in dept_name else Decimal('0')
-            
+            productions = Production.objects.filter(employee=emp, date__year=year, date__month=month)
             bonus_amt = Bonus.objects.filter(employee=emp, date__year=year, date__month=month).aggregate(tot=Sum('amount'))['tot'] or Decimal('0')
             adv_amt = Advance.objects.filter(employee=emp, date__year=year, date__month=month).aggregate(tot=Sum('amount'))['tot'] or Decimal('0')
             ded_amt = Deduction.objects.filter(employee=emp, date__year=year, date__month=month).aggregate(tot=Sum('amount'))['tot'] or Decimal('0')
-            
-            gross = round(earned_basic + prod_amt + incentive_amt + overtime_amt, 2)
-            pf_amt = round((gross * (emp.pf_percent or Decimal('0'))) / Decimal('100'))
-            esi_amt = round((gross * (emp.esi_percent or Decimal('0'))) / Decimal('100'))
-            
-            net = round((gross + bonus_amt) - (adv_amt + ded_amt + pf_amt + esi_amt))
-            net = max(net, Decimal('0'))
-            
+
+            m = _compute_salary_metrics(emp, attendances, productions, bonus_amt, adv_amt, ded_amt)
             Salary.objects.update_or_create(
                 employee=emp,
                 month=month,
                 year=year,
                 defaults={
-                    'basic_salary': round(earned_basic, 2),
-                    'overtime_amount': round(overtime_amt, 2),
-                    'production_amount': round(prod_amt, 2),
-                    'incentive_amount': round(incentive_amt, 2),
-                    'bonus': round(bonus_amt, 2),
-                    'advance': round(adv_amt, 2),
-                    'deduction': round(ded_amt, 2),
-                    'pf_amount': round(pf_amt, 2),
-                    'esi_amount': round(esi_amt, 2),
-                    'net_salary': round(net, 2),
+                    'basic_salary': m['earned_basic'],
+                    'overtime_amount': m['overtime_amt'],
+                    'production_amount': m['prod_amt'],
+                    'incentive_amount': m['incentive_amt'],
+                    'bonus': m['bonus_amt'],
+                    'advance': m['adv_amt'],
+                    'deduction': m['ded_amt'],
+                    'pf_amount': m['pf_amt'],
+                    'esi_amount': m['esi_amt'],
+                    'net_salary': m['net_salary'],
                 }
             )
     except Exception as err:
@@ -622,7 +690,7 @@ def salary_list(request):
         year = int(request.data.get("year", today.year))
         emp_id = request.data.get("employee")
 
-        employees = Employee.objects.filter(status="Active")
+        employees = Employee.objects.filter(status="Active").select_related("department")
         if emp_id:
             employees = employees.filter(pk=emp_id)
 
@@ -638,72 +706,39 @@ def salary_list(request):
                 attendances = Attendance.objects.filter(
                     employee=emp, date__year=year, date__month=month
                 )
-                present_days = attendances.filter(status="Present").count()
-                half_days = attendances.filter(status="Half Day").count()
-                # Holiday = 1 full paid day
-                holiday_days = attendances.filter(status="Holiday").count()
-                cl_days = attendances.filter(leave_type="CL").count()
-                el_days = attendances.filter(leave_type="EL").count()
-                total_worked_days = (Decimal(str(present_days))
-                                     + Decimal(str(holiday_days))
-                                     + Decimal(str(cl_days))
-                                     + Decimal(str(el_days))
-                                     + (Decimal(str(half_days)) * Decimal("0.5")))
-
-                total_ot_hours = attendances.aggregate(tot=Sum("overtime_hours"))["tot"] or Decimal("0")
-                overtime_amt = total_ot_hours * (emp.overtime_rate or Decimal("0"))
-
-                if basis_days > 0 and emp.basic_salary > 0:
-                    per_day_salary = emp.basic_salary / Decimal(str(basis_days))
-                    earned_basic = per_day_salary * total_worked_days
-                else:
-                    earned_basic = Decimal("0")
-
-                prod_amt = Production.objects.filter(
+                productions = Production.objects.filter(
                     employee=emp, date__year=year, date__month=month
-                ).aggregate(tot=Sum("total_amount"))["tot"] or Decimal("0")
-
-                # Cycle Press incentive: 15.62% on production amount
-                CYCLE_PRESS_INCENTIVE = Decimal("0.1562")
-                dept_name = (emp.department.name if emp.department else "").lower()
-                incentive_amt = Decimal("0")
-                if "cycle press" in dept_name:
-                    incentive_amt = round(prod_amt * CYCLE_PRESS_INCENTIVE, 2)
-
+                )
                 bonus_amt = Bonus.objects.filter(
                     employee=emp, date__year=year, date__month=month
                 ).aggregate(tot=Sum("amount"))["tot"] or Decimal("0")
-
                 adv_amt = Advance.objects.filter(
                     employee=emp, date__year=year, date__month=month
                 ).aggregate(tot=Sum("amount"))["tot"] or Decimal("0")
-
                 ded_amt = Deduction.objects.filter(
                     employee=emp, date__year=year, date__month=month
                 ).aggregate(tot=Sum("amount"))["tot"] or Decimal("0")
 
-                gross = round(earned_basic + prod_amt + incentive_amt + overtime_amt, 2)
-                pf_amt = round((gross * (emp.pf_percent or Decimal("0"))) / Decimal("100"))
-                esi_amt = round((gross * (emp.esi_percent or Decimal("0"))) / Decimal("100"))
-
-                net = round((gross + bonus_amt) - (adv_amt + ded_amt + pf_amt + esi_amt))
-                net = max(net, Decimal("0"))
+                m = _compute_salary_metrics(
+                    emp, attendances, productions, bonus_amt, adv_amt, ded_amt,
+                    monthly_basis_days=basis_days
+                )
 
                 sal, created = Salary.objects.update_or_create(
                     employee=emp,
                     month=month,
                     year=year,
                     defaults={
-                        "basic_salary": round(earned_basic, 2),
-                        "overtime_amount": round(overtime_amt, 2),
-                        "production_amount": round(prod_amt, 2),
-                        "incentive_amount": round(incentive_amt, 2),
-                        "bonus": round(bonus_amt, 2),
-                        "advance": round(adv_amt, 2),
-                        "deduction": round(ded_amt, 2),
-                        "pf_amount": round(pf_amt, 2),
-                        "esi_amount": round(esi_amt, 2),
-                        "net_salary": round(net, 2),
+                        "basic_salary": m["earned_basic"],
+                        "overtime_amount": m["overtime_amt"],
+                        "production_amount": m["prod_amt"],
+                        "incentive_amount": m["incentive_amt"],
+                        "bonus": m["bonus_amt"],
+                        "advance": m["adv_amt"],
+                        "deduction": m["ded_amt"],
+                        "pf_amount": m["pf_amt"],
+                        "esi_amount": m["esi_amt"],
+                        "net_salary": m["net_salary"],
                     }
                 )
                 generated_salaries.append(sal)
@@ -800,11 +835,16 @@ def salary_slip(request, pk):
             "remarks": p.remarks or "",
         })
 
+    metrics = _compute_salary_metrics(emp, attendances, productions)
+
     return Response({
         "salary": SalarySerializer(sal).data,
         "employee": EmployeeSerializer(emp).data,
         "attendance_summary": {
             "days_in_month": days_in_month,
+            "salary_type": metrics["salary_type"],
+            "basis_days": metrics["basis_days"],
+            "daily_wage_rate": float(metrics["daily_wage_rate"]),
             "present_days": present_days,
             "half_days": half_days,
             "absent_days": real_absent_days,
@@ -813,8 +853,8 @@ def salary_slip(request, pk):
             "el_days": el_days,
             "lop_days": lop_days,
             "week_off_days": week_off_days,
-            "total_worked_days": present_days + holiday_days + cl_days + el_days + (half_days * 0.5),
-            "total_active_days": len(all_active_dates),
+            "total_worked_days": float(metrics["payable_days"]),
+            "total_active_days": float(metrics["active_days"]),
             "total_overtime_hours": total_overtime_hours,
         },
         "attendance_detail": attendance_detail,
@@ -1478,24 +1518,7 @@ def _safe_excel_sheet_name(raw_name, existing_names):
 
 def _compute_employee_month_row(emp, att_list, prod_list, sal_obj, bonus_sum, adv_sum, ded_sum):
     """Build normalized monthly metrics for one employee using saved Salary or live calculation."""
-    present_days = sum(1 for a in att_list if a.status == "Present")
-    half_days = sum(1 for a in att_list if a.status == "Half Day")
-    holiday_days = sum(1 for a in att_list if a.status == "Holiday")
-    cl_days = sum(1 for a in att_list if a.leave_type == "CL")
-    el_days = sum(1 for a in att_list if a.leave_type == "EL")
-    paid_leave_holiday = holiday_days + cl_days + el_days
-    worked_days = (
-        Decimal(present_days + paid_leave_holiday)
-        + Decimal(half_days) * Decimal("0.5")
-    )
-
-    ot_hours = sum((Decimal(str(a.overtime_hours or 0)) for a in att_list), Decimal("0"))
-    ot_rate = Decimal(str(emp.overtime_rate or 0))
-    monthly_basic = Decimal(str(emp.basic_salary or 0))
-    daily_wage_rate = round(monthly_basic / Decimal("26"), 2) if monthly_basic > 0 else Decimal("0")
-
-    prod_qty = sum((Decimal(str(p.quantity or 0)) for p in prod_list), Decimal("0"))
-    prod_amt_live = sum((Decimal(str(p.total_amount or 0)) for p in prod_list), Decimal("0"))
+    m = _compute_salary_metrics(emp, att_list, prod_list, bonus_sum, adv_sum, ded_sum)
 
     if sal_obj is not None:
         earned_basic = Decimal(str(sal_obj.basic_salary or 0))
@@ -1509,34 +1532,36 @@ def _compute_employee_month_row(emp, att_list, prod_list, sal_obj, bonus_sum, ad
         esi_amt = Decimal(str(sal_obj.esi_amount or 0))
         net_salary = Decimal(str(sal_obj.net_salary or 0))
     else:
-        per_day = monthly_basic / Decimal("26") if monthly_basic > 0 else Decimal("0")
-        earned_basic = round(per_day * worked_days, 2)
-        overtime_amt = round(ot_hours * ot_rate, 2)
-        prod_amt = round(prod_amt_live, 2)
-        dept_lower = (emp.department.name if emp.department else "").lower()
-        incentive_amt = round(prod_amt * Decimal("0.1562"), 2) if "cycle press" in dept_lower else Decimal("0")
-        bonus_amt = round(bonus_sum, 2)
-        adv_amt = round(adv_sum, 2)
-        other_ded = round(ded_sum, 2)
-        gross = round(earned_basic + prod_amt + incentive_amt + overtime_amt, 2)
-        pf_amt = round((gross * Decimal(str(emp.pf_percent or 0))) / Decimal("100"))
-        esi_amt = round((gross * Decimal(str(emp.esi_percent or 0))) / Decimal("100"))
-        net_salary = max(round((gross + bonus_amt) - (adv_amt + other_ded + pf_amt + esi_amt)), Decimal("0"))
+        earned_basic = m["earned_basic"]
+        overtime_amt = m["overtime_amt"]
+        prod_amt = m["prod_amt"]
+        incentive_amt = m["incentive_amt"]
+        bonus_amt = m["bonus_amt"]
+        adv_amt = m["adv_amt"]
+        other_ded = m["ded_amt"]
+        pf_amt = m["pf_amt"]
+        esi_amt = m["esi_amt"]
+        net_salary = m["net_salary"]
+
+    basis_label = "Dihari (÷30)" if m["salary_type"] == "Dihari" else "Monthly (÷26)"
 
     return {
         "employee": emp,
-        "monthly_basic": float(monthly_basic),
-        "daily_wage_rate": float(daily_wage_rate),
-        "present_days": present_days,
-        "half_days": half_days,
-        "paid_leave_holiday": paid_leave_holiday,
-        "worked_days": float(worked_days),
+        "salary_type": m["salary_type"],
+        "salary_basis_label": basis_label,
+        "monthly_basic": float(m["monthly_salary"]),
+        "daily_wage_rate": float(m["daily_wage_rate"]),
+        "present_days": m["present_days"],
+        "half_days": m["half_days"],
+        "paid_leave_holiday": m["paid_leave_holiday"],
+        "active_days": float(m["active_days"]),
+        "worked_days": float(m["payable_days"]),
         "earned_basic": float(earned_basic),
-        "prod_qty": float(prod_qty),
+        "prod_qty": float(m["prod_qty"]),
         "prod_amt": float(prod_amt),
         "incentive_amt": float(incentive_amt),
-        "ot_hours": float(ot_hours),
-        "ot_rate": float(ot_rate),
+        "ot_hours": float(m["ot_hours"]),
+        "ot_rate": float(m["ot_rate"]),
         "overtime_amt": float(overtime_amt),
         "bonus_amt": float(bonus_amt),
         "adv_amt": float(adv_amt),
@@ -1672,14 +1697,14 @@ def export_monthly_data_excel(request):
     align_hdr = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
     EMP_HEADERS = [
-        "S.No", "Emp Code", "Employee Name", "Designation", "Type",
-        "Monthly Basic (₹)", "Daily Wage Rate (₹)",
-        "Present", "Half Day", "Paid Leave/Hol", "Worked Days",
-        "Earned Daily Wages (₹)", "Total Prod Qty", "Production Amt (₹)",
+        "S.No", "Emp Code", "Employee Name", "Designation", "Emp Type", "Salary Basis",
+        "Total Salary (₹)", "Daily Wage Rate (₹)",
+        "Present", "Half Day", "CL+EL+Hol", "Active Days", "Payable Days",
+        "Earned Wages (₹)", "Total Prod Qty", "Production Amt (₹)",
         "Incentive (₹)", "OT Hours", "OT Rate (₹/Hr)", "OT Amount (₹)",
         "Bonus (₹)", "Advance (₹)", "PF+ESI+Ded (₹)", "Net Salary (₹)",
     ]
-    NUM_COLS = len(EMP_HEADERS)  # 22 (A..V)
+    NUM_COLS = len(EMP_HEADERS)  # 24 (A..X)
 
     def write_emp_table_header(ws, row_idx):
         ws.row_dimensions[row_idx].height = 28
@@ -1698,11 +1723,13 @@ def export_monthly_data_excel(request):
             emp.name,
             emp.designation or "-",
             emp.employee_type,
+            r["salary_basis_label"],
             r["monthly_basic"],
             r["daily_wage_rate"],
             r["present_days"],
             r["half_days"],
             r["paid_leave_holiday"],
+            r["active_days"],
             r["worked_days"],
             r["earned_basic"],
             r["prod_qty"],
@@ -1719,29 +1746,29 @@ def export_monthly_data_excel(request):
         ws.row_dimensions[row_idx].height = 20
         for col_idx, val in enumerate(vals, 1):
             cell = ws.cell(row_idx, col_idx, val)
-            cell.font = font_bold if col_idx == 22 else font_data
+            cell.font = font_bold if col_idx == 24 else font_data
             if zebra:
                 cell.fill = fill_zebra
             cell.border = border_cell
-            if col_idx in (1, 2, 5):
+            if col_idx in (1, 2, 5, 6):
                 cell.alignment = align_c
             elif col_idx in (3, 4):
                 cell.alignment = align_l
             else:
                 cell.alignment = align_r
-                if col_idx in (8, 9, 10):
+                if col_idx in (9, 10, 11):
                     cell.number_format = "#,##0"
-                elif col_idx in (11, 13, 16):
+                elif col_idx in (12, 13, 15, 18):
                     cell.number_format = "#,##0.##"
                 else:
                     cell.number_format = "#,##0.00"
 
     # Columns in EMP_HEADERS that should be summed in subtotals / grand totals
-    SUM_EMP_COLS = {8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22}
+    SUM_EMP_COLS = {9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24}
 
     def write_emp_sum_row(ws, row_idx, label, start_row, end_row, is_grand=False, subtotal_rows=None):
         ws.row_dimensions[row_idx].height = 22
-        ws.merge_cells(start_row=row_idx, start_column=1, end_row=row_idx, end_column=7)
+        ws.merge_cells(start_row=row_idx, start_column=1, end_row=row_idx, end_column=8)
         lbl_cell = ws.cell(row_idx, 1, label)
         lbl_cell.font = font_grand if is_grand else font_bold
         lbl_cell.alignment = align_r
@@ -1757,9 +1784,9 @@ def export_monthly_data_excel(request):
                     cell.value = f"=SUM({col_let}{start_row}:{col_let}{end_row})"
                 cell.font = font_grand if is_grand else font_bold
                 cell.alignment = align_r
-                if c in (8, 9, 10):
+                if c in (9, 10, 11):
                     cell.number_format = "#,##0"
-                elif c in (11, 13, 16):
+                elif c in (12, 13, 15, 18):
                     cell.number_format = "#,##0.##"
                 else:
                     cell.number_format = "#,##0.00"
@@ -1859,16 +1886,16 @@ def export_monthly_data_excel(request):
                 (1, d_idx, align_c, "0"),
                 (2, dept_name, align_l, None),
                 (3, emp_cnt, align_c, "#,##0"),
-                (4, f"=K{sub_r}", align_r, "#,##0.##"),
-                (5, f"=L{sub_r}", align_r, "#,##0.00"),
-                (6, f"=M{sub_r}", align_r, "#,##0.##"),
-                (7, f"=N{sub_r}", align_r, "#,##0.00"),
-                (8, f"=O{sub_r}", align_r, "#,##0.00"),
-                (9, f"=P{sub_r}", align_r, "#,##0.##"),
-                (10, f"=R{sub_r}", align_r, "#,##0.00"),
-                (11, f"=S{sub_r}", align_r, "#,##0.00"),
-                (12, f"=T{sub_r}+U{sub_r}", align_r, "#,##0.00"),
-                (13, f"=V{sub_r}", align_r, "#,##0.00"),
+                (4, f"=M{sub_r}", align_r, "#,##0.##"),
+                (5, f"=N{sub_r}", align_r, "#,##0.00"),
+                (6, f"=O{sub_r}", align_r, "#,##0.##"),
+                (7, f"=P{sub_r}", align_r, "#,##0.00"),
+                (8, f"=Q{sub_r}", align_r, "#,##0.00"),
+                (9, f"=R{sub_r}", align_r, "#,##0.##"),
+                (10, f"=T{sub_r}", align_r, "#,##0.00"),
+                (11, f"=U{sub_r}", align_r, "#,##0.00"),
+                (12, f"=V{sub_r}+W{sub_r}", align_r, "#,##0.00"),
+                (13, f"=X{sub_r}", align_r, "#,##0.00"),
             ]
             for c_idx, val, aln, num_fmt in row_formulas:
                 cell = ws_all.cell(sr, c_idx, val)
@@ -1903,10 +1930,10 @@ def export_monthly_data_excel(request):
                     cell.number_format = "#,##0.00"
 
     ALL_COL_WIDTHS = {
-        1: 7, 2: 12, 3: 24, 4: 18, 5: 12,
-        6: 16, 7: 16, 8: 9, 9: 9, 10: 13, 11: 12,
-        12: 19, 13: 14, 14: 17, 15: 14, 16: 11,
-        17: 13, 18: 15, 19: 13, 20: 13, 21: 16, 22: 17,
+        1: 7, 2: 12, 3: 24, 4: 18, 5: 12, 6: 15,
+        7: 16, 8: 16, 9: 9, 10: 9, 11: 11, 12: 12, 13: 13,
+        14: 18, 15: 14, 16: 17, 17: 14, 18: 11,
+        19: 13, 20: 15, 21: 13, 22: 13, 23: 16, 24: 17,
     }
     for c_idx, width in ALL_COL_WIDTHS.items():
         ws_all.column_dimensions[get_column_letter(c_idx)].width = width
@@ -2017,11 +2044,20 @@ def export_monthly_data_excel(request):
                     elif m_label == "Daily Wage (₹)":
                         cell.alignment = align_r
                         cell.number_format = "#,##0"
-                        if att_obj and daily_rate > 0:
-                            if att_obj.status in ("Present", "Holiday") or att_obj.leave_type in ("CL", "EL"):
-                                cell.value = round(daily_rate, 2)
-                            elif att_obj.status == "Half Day":
-                                cell.value = round(daily_rate * 0.5, 2)
+                        if daily_rate > 0:
+                            q_day = prod_qty_by_emp_day.get((emp.id, day_num), 0)
+                            if r["salary_type"] == "Dihari":
+                                if att_obj and att_obj.status == "Present":
+                                    cell.value = round(daily_rate, 2)
+                                elif att_obj and att_obj.status == "Half Day":
+                                    cell.value = round(daily_rate * 0.5, 2)
+                                elif q_day > 0:
+                                    cell.value = round(daily_rate, 2)
+                            else:
+                                if att_obj and (att_obj.status in ("Present", "Holiday") or att_obj.leave_type in ("CL", "EL")):
+                                    cell.value = round(daily_rate, 2)
+                                elif att_obj and att_obj.status == "Half Day":
+                                    cell.value = round(daily_rate * 0.5, 2)
                     elif m_label == "Production Qty":
                         cell.alignment = align_r
                         cell.number_format = "#,##0.##"
@@ -2075,3 +2111,26 @@ def export_monthly_data_excel(request):
     )
     response["Content-Disposition"] = f'attachment; filename="{filename}"'
     return response
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def bulk_update_salary_type(request):
+    """Bulk update salary_type ('Monthly' or 'Dihari') by employee_ids or department_id."""
+    salary_type = request.data.get("salary_type")
+    if salary_type not in ("Monthly", "Dihari"):
+        return Response({"error": "salary_type must be 'Monthly' or 'Dihari'."}, status=status.HTTP_400_BAD_REQUEST)
+
+    emp_ids = request.data.get("employee_ids") or []
+    dept_id = request.data.get("department_id")
+
+    qs = Employee.objects.filter(status="Active")
+    if emp_ids:
+        qs = qs.filter(id__in=emp_ids)
+    elif dept_id:
+        qs = qs.filter(department_id=dept_id)
+    else:
+        return Response({"error": "Provide employee_ids or department_id."}, status=status.HTTP_400_BAD_REQUEST)
+
+    updated = qs.update(salary_type=salary_type)
+    return Response({"ok": True, "updated": updated, "salary_type": salary_type})
