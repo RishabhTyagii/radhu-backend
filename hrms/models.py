@@ -24,11 +24,6 @@ STATUS = (
     ("Inactive", "Inactive"),
 )
 
-SALARY_TYPE = (
-    ("Monthly", "Monthly (Salary / 26 x Paid Days)"),
-    ("Dihari", "Dihari / Daily Wages (Salary / 30 x Active Days)"),
-)
-
 
 class Employee(models.Model):
     employee_code = models.CharField(max_length=20, unique=True, db_index=True)
@@ -54,7 +49,6 @@ class Employee(models.Model):
     ifsc = models.CharField(max_length=20, blank=True)
     uan = models.CharField(max_length=30, blank=True)
     esi_number = models.CharField(max_length=30, blank=True)
-    salary_type = models.CharField(max_length=20, choices=SALARY_TYPE, default="Monthly")
     basic_salary = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     hourly_rate = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     overtime_rate = models.DecimalField(max_digits=10, decimal_places=2, default=0)

@@ -81,12 +81,11 @@ class SalarySerializer(serializers.ModelSerializer):
     employee_code = serializers.CharField(source="employee.employee_code", read_only=True)
     employee_name = serializers.CharField(source="employee.name", read_only=True)
     department_name = serializers.CharField(source="employee.department.name", default="", read_only=True)
-    salary_type = serializers.CharField(source="employee.salary_type", default="Monthly", read_only=True)
 
     class Meta:
         model = Salary
         fields = [
-            "id", "employee", "employee_code", "employee_name", "department_name", "salary_type",
+            "id", "employee", "employee_code", "employee_name", "department_name",
             "month", "year",
             "basic_salary", "overtime_amount", "production_amount", "incentive_amount",
             "bonus", "advance", "deduction", "pf_amount", "esi_amount",

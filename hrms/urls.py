@@ -7,8 +7,7 @@ urlpatterns = [
     path("departments/", views.department_list, name="hrms_department_list"),
     path("departments/<int:pk>/", views.department_detail, name="hrms_department_detail"),
     
-    path('employees/', views.employee_list, name="hrms_employee_list"),
-    path('employees/bulk-salary-type/', views.bulk_update_salary_type, name="hrms_bulk_salary_type"),
+    path("employees/", views.employee_list, name="hrms_employee_list"),
     path("employees/<int:pk>/", views.employee_detail, name="hrms_employee_detail"),
     
     path("attendance/", views.attendance_list, name="hrms_attendance_list"),
