@@ -36,4 +36,5 @@ urlpatterns = [
     path('item-rates/', views.item_rates_list, name="hrms_item_rates_list"),
     path('item-rates/<int:pk>/', views.item_rate_detail, name="hrms_item_rate_detail"),
     path('production/export-cycle-press-excel/', views.export_cycle_press_production_excel, name="hrms_export_cycle_press_production_excel"),
+    path('export-monthly-data/', views.export_monthly_data_excel, name="hrms_export_monthly_data_excel"),
 ]

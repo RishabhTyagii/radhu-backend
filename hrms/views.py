@@ -1434,3 +1434,644 @@ def export_cycle_press_production_excel(request):
     )
     response["Content-Disposition"] = f'attachment; filename="{filename}"'
     return response
+
+
+def _parse_target_year_month(request):
+    """Parse YYYY-MM or year/month query parameters, defaulting to today."""
+    today = datetime.date.today()
+    month_param = request.query_params.get("month") or request.GET.get("month")
+    year_param = request.query_params.get("year") or request.GET.get("year")
+
+    target_year = today.year
+    target_month = today.month
+
+    if month_param and "-" in str(month_param):
+        try:
+            parts = str(month_param).strip().split("-")
+            target_year = int(parts[0])
+            target_month = int(parts[1])
+        except Exception:
+            pass
+    else:
+        if year_param and str(year_param).isdigit():
+            target_year = int(year_param)
+        if month_param and str(month_param).isdigit():
+            target_month = int(month_param)
+
+    if not (1 <= target_month <= 12):
+        target_month = today.month
+    return target_year, target_month
+
+
+def _safe_excel_sheet_name(raw_name, existing_names):
+    """Return a valid, unique Excel worksheet title (<=31 chars)."""
+    cleaned = re.sub(r'[\\/*?:\[\]]', '', str(raw_name or "Sheet")).strip() or "Department"
+    base = cleaned[:31]
+    candidate = base
+    idx = 1
+    while candidate in existing_names:
+        suffix = f"_{idx}"
+        candidate = f"{cleaned[:31 - len(suffix)]}{suffix}"
+        idx += 1
+    return candidate
+
+
+def _compute_employee_month_row(emp, att_list, prod_list, sal_obj, bonus_sum, adv_sum, ded_sum):
+    """Build normalized monthly metrics for one employee using saved Salary or live calculation."""
+    present_days = sum(1 for a in att_list if a.status == "Present")
+    half_days = sum(1 for a in att_list if a.status == "Half Day")
+    holiday_days = sum(1 for a in att_list if a.status == "Holiday")
+    cl_days = sum(1 for a in att_list if a.leave_type == "CL")
+    el_days = sum(1 for a in att_list if a.leave_type == "EL")
+    paid_leave_holiday = holiday_days + cl_days + el_days
+    worked_days = (
+        Decimal(present_days + paid_leave_holiday)
+        + Decimal(half_days) * Decimal("0.5")
+    )
+
+    ot_hours = sum((Decimal(str(a.overtime_hours or 0)) for a in att_list), Decimal("0"))
+    ot_rate = Decimal(str(emp.overtime_rate or 0))
+    monthly_basic = Decimal(str(emp.basic_salary or 0))
+    daily_wage_rate = round(monthly_basic / Decimal("26"), 2) if monthly_basic > 0 else Decimal("0")
+
+    prod_qty = sum((Decimal(str(p.quantity or 0)) for p in prod_list), Decimal("0"))
+    prod_amt_live = sum((Decimal(str(p.total_amount or 0)) for p in prod_list), Decimal("0"))
+
+    if sal_obj is not None:
+        earned_basic = Decimal(str(sal_obj.basic_salary or 0))
+        overtime_amt = Decimal(str(sal_obj.overtime_amount or 0))
+        prod_amt = Decimal(str(sal_obj.production_amount or 0))
+        incentive_amt = Decimal(str(sal_obj.incentive_amount or 0))
+        bonus_amt = Decimal(str(sal_obj.bonus or 0))
+        adv_amt = Decimal(str(sal_obj.advance or 0))
+        other_ded = Decimal(str(sal_obj.deduction or 0))
+        pf_amt = Decimal(str(sal_obj.pf_amount or 0))
+        esi_amt = Decimal(str(sal_obj.esi_amount or 0))
+        net_salary = Decimal(str(sal_obj.net_salary or 0))
+    else:
+        per_day = monthly_basic / Decimal("26") if monthly_basic > 0 else Decimal("0")
+        earned_basic = round(per_day * worked_days, 2)
+        overtime_amt = round(ot_hours * ot_rate, 2)
+        prod_amt = round(prod_amt_live, 2)
+        dept_lower = (emp.department.name if emp.department else "").lower()
+        incentive_amt = round(prod_amt * Decimal("0.1562"), 2) if "cycle press" in dept_lower else Decimal("0")
+        bonus_amt = round(bonus_sum, 2)
+        adv_amt = round(adv_sum, 2)
+        other_ded = round(ded_sum, 2)
+        gross = round(earned_basic + prod_amt + incentive_amt + overtime_amt, 2)
+        pf_amt = round((gross * Decimal(str(emp.pf_percent or 0))) / Decimal("100"))
+        esi_amt = round((gross * Decimal(str(emp.esi_percent or 0))) / Decimal("100"))
+        net_salary = max(round((gross + bonus_amt) - (adv_amt + other_ded + pf_amt + esi_amt)), Decimal("0"))
+
+    return {
+        "employee": emp,
+        "monthly_basic": float(monthly_basic),
+        "daily_wage_rate": float(daily_wage_rate),
+        "present_days": present_days,
+        "half_days": half_days,
+        "paid_leave_holiday": paid_leave_holiday,
+        "worked_days": float(worked_days),
+        "earned_basic": float(earned_basic),
+        "prod_qty": float(prod_qty),
+        "prod_amt": float(prod_amt),
+        "incentive_amt": float(incentive_amt),
+        "ot_hours": float(ot_hours),
+        "ot_rate": float(ot_rate),
+        "overtime_amt": float(overtime_amt),
+        "bonus_amt": float(bonus_amt),
+        "adv_amt": float(adv_amt),
+        "other_ded_pf_esi": float(other_ded + pf_amt + esi_amt),
+        "net_salary": float(net_salary),
+    }
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def export_monthly_data_excel(request):
+    """
+    Export full monthly HRMS workbook (.xlsx) for a selected month:
+    - Sheet 1 ('All Departments'): Department-wise summary table + all departments
+      grouped section-by-section with employee daily wages, total production, OT, and salary.
+    - Sheet 2..N (one sheet per Department): Department employee totals + 1..31 day-wise
+      attendance/wages, production qty, and OT hours register.
+    """
+    import calendar
+    from collections import defaultdict
+    from io import BytesIO
+    from django.http import HttpResponse
+    import openpyxl
+    from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    target_year, target_month = _parse_target_year_month(request)
+    _, num_days = calendar.monthrange(target_year, target_month)
+    month_label = f"{calendar.month_name[target_month]} {target_year}"
+
+    sync_all_cycletyre_entries()
+
+    # Load all monthly records in bulk
+    att_qs = Attendance.objects.filter(
+        date__year=target_year, date__month=target_month
+    ).select_related("employee")
+    prod_qs = Production.objects.filter(
+        date__year=target_year, date__month=target_month
+    ).select_related("employee")
+    sal_qs = Salary.objects.filter(month=target_month, year=target_year)
+
+    att_by_emp = defaultdict(list)
+    att_by_emp_day = {}
+    active_emp_ids = set()
+    for a in att_qs:
+        att_by_emp[a.employee_id].append(a)
+        att_by_emp_day[(a.employee_id, a.date.day)] = a
+        active_emp_ids.add(a.employee_id)
+
+    prod_by_emp = defaultdict(list)
+    prod_qty_by_emp_day = defaultdict(float)
+    for p in prod_qs:
+        prod_by_emp[p.employee_id].append(p)
+        prod_qty_by_emp_day[(p.employee_id, p.date.day)] += float(p.quantity or 0)
+        active_emp_ids.add(p.employee_id)
+
+    sal_by_emp = {s.employee_id: s for s in sal_qs}
+    active_emp_ids.update(sal_by_emp.keys())
+
+    bonus_by_emp = {
+        r["employee_id"]: Decimal(str(r["tot"] or 0))
+        for r in Bonus.objects.filter(date__year=target_year, date__month=target_month)
+        .values("employee_id").annotate(tot=Sum("amount"))
+    }
+    adv_by_emp = {
+        r["employee_id"]: Decimal(str(r["tot"] or 0))
+        for r in Advance.objects.filter(date__year=target_year, date__month=target_month)
+        .values("employee_id").annotate(tot=Sum("amount"))
+    }
+    ded_by_emp = {
+        r["employee_id"]: Decimal(str(r["tot"] or 0))
+        for r in Deduction.objects.filter(date__year=target_year, date__month=target_month)
+        .values("employee_id").annotate(tot=Sum("amount"))
+    }
+    for d_map in (bonus_by_emp, adv_by_emp, ded_by_emp):
+        active_emp_ids.update(d_map.keys())
+
+    employees = list(
+        Employee.objects.filter(
+            Q(status="Active") | Q(id__in=active_emp_ids)
+        ).select_related("department").order_by("department__name", "employee_code", "name")
+    )
+
+    dept_groups = defaultdict(list)
+    for emp in employees:
+        dept_name = emp.department.name if emp.department else "Unassigned"
+        row = _compute_employee_month_row(
+            emp,
+            att_by_emp.get(emp.id, []),
+            prod_by_emp.get(emp.id, []),
+            sal_by_emp.get(emp.id),
+            bonus_by_emp.get(emp.id, Decimal("0")),
+            adv_by_emp.get(emp.id, Decimal("0")),
+            ded_by_emp.get(emp.id, Decimal("0")),
+        )
+        dept_groups[dept_name].append(row)
+
+    ordered_depts = sorted(k for k in dept_groups.keys() if k != "Unassigned")
+    if "Unassigned" in dept_groups:
+        ordered_depts.append("Unassigned")
+
+    wb = openpyxl.Workbook()
+    ws_all = wb.active
+    ws_all.title = "All Departments"
+    ws_all.views.sheetView[0].showGridLines = True
+
+    # Shared styles
+    thin = Side(style="thin", color="CBD5E1")
+    med_dark = Side(style="medium", color="1E293B")
+    border_cell = Border(left=thin, right=thin, top=thin, bottom=thin)
+    border_total = Border(left=thin, right=thin, top=med_dark, bottom=med_dark)
+
+    fill_title = PatternFill("solid", fgColor="0F172A")
+    fill_dept_banner = PatternFill("solid", fgColor="1E3A8A")
+    fill_header = PatternFill("solid", fgColor="E2E8F0")
+    fill_subtotal = PatternFill("solid", fgColor="EFF6FF")
+    fill_grand = PatternFill("solid", fgColor="DCFCE7")
+    fill_zebra = PatternFill("solid", fgColor="F8FAFC")
+    fill_sun = PatternFill("solid", fgColor="FEF2F2")
+
+    font_title = Font(name="Calibri", size=15, bold=True, color="FFFFFF")
+    font_sub = Font(name="Calibri", size=10, italic=True, color="475569")
+    font_sec = Font(name="Calibri", size=12, bold=True, color="0F172A")
+    font_dept = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    font_hdr = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    font_data = Font(name="Calibri", size=10, color="0F172A")
+    font_bold = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    font_grand = Font(name="Calibri", size=11, bold=True, color="14532D")
+
+    align_l = Alignment(horizontal="left", vertical="center")
+    align_c = Alignment(horizontal="center", vertical="center")
+    align_r = Alignment(horizontal="right", vertical="center")
+    align_hdr = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    EMP_HEADERS = [
+        "S.No", "Emp Code", "Employee Name", "Designation", "Type",
+        "Monthly Basic (₹)", "Daily Wage Rate (₹)",
+        "Present", "Half Day", "Paid Leave/Hol", "Worked Days",
+        "Earned Daily Wages (₹)", "Total Prod Qty", "Production Amt (₹)",
+        "Incentive (₹)", "OT Hours", "OT Rate (₹/Hr)", "OT Amount (₹)",
+        "Bonus (₹)", "Advance (₹)", "PF+ESI+Ded (₹)", "Net Salary (₹)",
+    ]
+    NUM_COLS = len(EMP_HEADERS)  # 22 (A..V)
+
+    def write_emp_table_header(ws, row_idx):
+        ws.row_dimensions[row_idx].height = 28
+        for col_idx, title in enumerate(EMP_HEADERS, 1):
+            cell = ws.cell(row_idx, col_idx, title)
+            cell.font = font_hdr
+            cell.fill = fill_header
+            cell.alignment = align_hdr
+            cell.border = border_cell
+
+    def write_emp_row(ws, row_idx, seq_no, r, zebra=False):
+        emp = r["employee"]
+        vals = [
+            seq_no,
+            emp.employee_code,
+            emp.name,
+            emp.designation or "-",
+            emp.employee_type,
+            r["monthly_basic"],
+            r["daily_wage_rate"],
+            r["present_days"],
+            r["half_days"],
+            r["paid_leave_holiday"],
+            r["worked_days"],
+            r["earned_basic"],
+            r["prod_qty"],
+            r["prod_amt"],
+            r["incentive_amt"],
+            r["ot_hours"],
+            r["ot_rate"],
+            r["overtime_amt"],
+            r["bonus_amt"],
+            r["adv_amt"],
+            r["other_ded_pf_esi"],
+            r["net_salary"],
+        ]
+        ws.row_dimensions[row_idx].height = 20
+        for col_idx, val in enumerate(vals, 1):
+            cell = ws.cell(row_idx, col_idx, val)
+            cell.font = font_bold if col_idx == 22 else font_data
+            if zebra:
+                cell.fill = fill_zebra
+            cell.border = border_cell
+            if col_idx in (1, 2, 5):
+                cell.alignment = align_c
+            elif col_idx in (3, 4):
+                cell.alignment = align_l
+            else:
+                cell.alignment = align_r
+                if col_idx in (8, 9, 10):
+                    cell.number_format = "#,##0"
+                elif col_idx in (11, 13, 16):
+                    cell.number_format = "#,##0.##"
+                else:
+                    cell.number_format = "#,##0.00"
+
+    # Columns in EMP_HEADERS that should be summed in subtotals / grand totals
+    SUM_EMP_COLS = {8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22}
+
+    def write_emp_sum_row(ws, row_idx, label, start_row, end_row, is_grand=False, subtotal_rows=None):
+        ws.row_dimensions[row_idx].height = 22
+        ws.merge_cells(start_row=row_idx, start_column=1, end_row=row_idx, end_column=7)
+        lbl_cell = ws.cell(row_idx, 1, label)
+        lbl_cell.font = font_grand if is_grand else font_bold
+        lbl_cell.alignment = align_r
+        for c in range(1, NUM_COLS + 1):
+            cell = ws.cell(row_idx, c)
+            cell.fill = fill_grand if is_grand else fill_subtotal
+            cell.border = border_total
+            if c in SUM_EMP_COLS:
+                col_let = get_column_letter(c)
+                if subtotal_rows:
+                    cell.value = "=" + "+".join(f"{col_let}{sr}" for sr in subtotal_rows)
+                else:
+                    cell.value = f"=SUM({col_let}{start_row}:{col_let}{end_row})"
+                cell.font = font_grand if is_grand else font_bold
+                cell.alignment = align_r
+                if c in (8, 9, 10):
+                    cell.number_format = "#,##0"
+                elif c in (11, 13, 16):
+                    cell.number_format = "#,##0.##"
+                else:
+                    cell.number_format = "#,##0.00"
+
+    # =========================================================================
+    # SHEET 1: ALL DEPARTMENTS (Summary + Separated Department Sections)
+    # =========================================================================
+    ws_all.merge_cells(start_row=1, start_column=1, end_row=1, end_column=NUM_COLS)
+    t_cell = ws_all.cell(1, 1, f"RADHU INDUSTRIES — HRMS MONTHLY DATA ({month_label.upper()})")
+    t_cell.font = font_title
+    t_cell.fill = fill_title
+    t_cell.alignment = align_c
+    ws_all.row_dimensions[1].height = 30
+
+    ws_all.merge_cells(start_row=2, start_column=1, end_row=2, end_column=NUM_COLS)
+    s_cell = ws_all.cell(
+        2, 1,
+        f"All Departments: Daily Wages, Total Production, Overtime (OT) & Net Salary | Generated: {datetime.date.today().strftime('%d-%b-%Y')}"
+    )
+    s_cell.font = font_sub
+    s_cell.alignment = align_c
+    ws_all.row_dimensions[2].height = 18
+
+    # Section 1: Department-Wise Summary Table (Rows 4 .. 4 + len(ordered_depts) + 2)
+    ws_all.cell(4, 1, "1. DEPARTMENT-WISE SUMMARY").font = font_sec
+    ws_all.row_dimensions[4].height = 22
+
+    SUM_HEADERS = [
+        "S.No", "Department", "Employees", "Worked Days",
+        "Earned Daily Wages (₹)", "Total Prod Qty", "Production Amt (₹)",
+        "Incentive (₹)", "OT Hours", "OT Amount (₹)",
+        "Bonus (₹)", "Total Deductions (₹)", "Net Salary (₹)",
+    ]
+    sum_hdr_row = 5
+    ws_all.row_dimensions[sum_hdr_row].height = 26
+    for c_idx, h_title in enumerate(SUM_HEADERS, 1):
+        c = ws_all.cell(sum_hdr_row, c_idx, h_title)
+        c.font = font_hdr
+        c.fill = fill_header
+        c.alignment = align_hdr
+        c.border = border_cell
+
+    sum_first_row = 6
+    sum_last_row = sum_first_row + max(len(ordered_depts), 1) - 1
+    detail_start_row = (sum_last_row + 1) + 3 if ordered_depts else 9
+
+    # Write Section 2 first starting at detail_start_row so we know exact subtotal rows
+    ws_all.cell(detail_start_row - 1, 1, "2. ALL DEPARTMENTS — EMPLOYEE-WISE BREAKDOWN").font = font_sec
+    ws_all.row_dimensions[detail_start_row - 1].height = 22
+
+    cur_row = detail_start_row
+    dept_subtotal_map = {}
+    subtotal_rows_list = []
+
+    for dept_name in ordered_depts:
+        rows = dept_groups[dept_name]
+        # Department Banner
+        ws_all.merge_cells(start_row=cur_row, start_column=1, end_row=cur_row, end_column=NUM_COLS)
+        b_cell = ws_all.cell(cur_row, 1, f"DEPARTMENT: {dept_name.upper()}  ({len(rows)} Employees)")
+        b_cell.font = font_dept
+        b_cell.fill = fill_dept_banner
+        b_cell.alignment = align_l
+        ws_all.row_dimensions[cur_row].height = 24
+        cur_row += 1
+
+        write_emp_table_header(ws_all, cur_row)
+        cur_row += 1
+
+        emp_start = cur_row
+        for idx, r in enumerate(rows, 1):
+            write_emp_row(ws_all, cur_row, idx, r, zebra=(idx % 2 == 0))
+            cur_row += 1
+        emp_end = cur_row - 1
+
+        write_emp_sum_row(ws_all, cur_row, f"Subtotal — {dept_name}", emp_start, emp_end)
+        dept_subtotal_map[dept_name] = cur_row
+        subtotal_rows_list.append(cur_row)
+        cur_row += 2  # Blank row between departments
+
+    if subtotal_rows_list:
+        write_emp_sum_row(
+            ws_all, cur_row, "GRAND TOTAL (ALL DEPARTMENTS)",
+            detail_start_row, cur_row - 1, is_grand=True, subtotal_rows=subtotal_rows_list
+        )
+    else:
+        ws_all.cell(cur_row, 1, "No employee data found for this month.").font = font_sub
+
+    # Populate Section 1 Summary Table referencing Section 2 Subtotal rows via Excel formulas
+    if ordered_depts:
+        for d_idx, dept_name in enumerate(ordered_depts, 1):
+            sr = sum_first_row + d_idx - 1
+            sub_r = dept_subtotal_map[dept_name]
+            emp_cnt = len(dept_groups[dept_name])
+            ws_all.row_dimensions[sr].height = 20
+
+            row_formulas = [
+                (1, d_idx, align_c, "0"),
+                (2, dept_name, align_l, None),
+                (3, emp_cnt, align_c, "#,##0"),
+                (4, f"=K{sub_r}", align_r, "#,##0.##"),
+                (5, f"=L{sub_r}", align_r, "#,##0.00"),
+                (6, f"=M{sub_r}", align_r, "#,##0.##"),
+                (7, f"=N{sub_r}", align_r, "#,##0.00"),
+                (8, f"=O{sub_r}", align_r, "#,##0.00"),
+                (9, f"=P{sub_r}", align_r, "#,##0.##"),
+                (10, f"=R{sub_r}", align_r, "#,##0.00"),
+                (11, f"=S{sub_r}", align_r, "#,##0.00"),
+                (12, f"=T{sub_r}+U{sub_r}", align_r, "#,##0.00"),
+                (13, f"=V{sub_r}", align_r, "#,##0.00"),
+            ]
+            for c_idx, val, aln, num_fmt in row_formulas:
+                cell = ws_all.cell(sr, c_idx, val)
+                cell.font = font_bold if c_idx in (2, 13) else font_data
+                if d_idx % 2 == 0:
+                    cell.fill = fill_zebra
+                cell.alignment = aln
+                cell.border = border_cell
+                if num_fmt:
+                    cell.number_format = num_fmt
+
+        gt_sum_row = sum_last_row + 1
+        ws_all.row_dimensions[gt_sum_row].height = 22
+        ws_all.merge_cells(start_row=gt_sum_row, start_column=1, end_row=gt_sum_row, end_column=2)
+        gt_lbl = ws_all.cell(gt_sum_row, 1, "GRAND TOTAL")
+        gt_lbl.font = font_grand
+        gt_lbl.alignment = align_r
+        for c_idx in range(1, 14):
+            cell = ws_all.cell(gt_sum_row, c_idx)
+            cell.fill = fill_grand
+            cell.border = border_total
+            if c_idx >= 3:
+                col_let = get_column_letter(c_idx)
+                cell.value = f"=SUM({col_let}{sum_first_row}:{col_let}{sum_last_row})"
+                cell.font = font_grand
+                cell.alignment = align_c if c_idx == 3 else align_r
+                if c_idx == 3:
+                    cell.number_format = "#,##0"
+                elif c_idx in (4, 6, 9):
+                    cell.number_format = "#,##0.##"
+                else:
+                    cell.number_format = "#,##0.00"
+
+    ALL_COL_WIDTHS = {
+        1: 7, 2: 12, 3: 24, 4: 18, 5: 12,
+        6: 16, 7: 16, 8: 9, 9: 9, 10: 13, 11: 12,
+        12: 19, 13: 14, 14: 17, 15: 14, 16: 11,
+        17: 13, 18: 15, 19: 13, 20: 13, 21: 16, 22: 17,
+    }
+    for c_idx, width in ALL_COL_WIDTHS.items():
+        ws_all.column_dimensions[get_column_letter(c_idx)].width = width
+    ws_all.freeze_panes = "D6"
+
+    # =========================================================================
+    # SHEETS 2..N: INDIVIDUAL DEPARTMENT SHEETS (Summary + Day 1..31 Register)
+    # =========================================================================
+    ATT_CODE_MAP = {
+        "Present": "P",
+        "Absent": "A",
+        "Half Day": "HD",
+        "Holiday": "H",
+        "Week Off": "WO",
+    }
+
+    for dept_name in ordered_depts:
+        rows = dept_groups[dept_name]
+        tab_title = _safe_excel_sheet_name(dept_name, set(wb.sheetnames))
+        ws_d = wb.create_sheet(title=tab_title)
+        ws_d.views.sheetView[0].showGridLines = True
+
+        # Top Department Summary Block
+        ws_d.merge_cells(start_row=1, start_column=1, end_row=1, end_column=NUM_COLS)
+        dt_cell = ws_d.cell(1, 1, f"{dept_name.upper()} — MONTHLY REPORT ({month_label.upper()})")
+        dt_cell.font = font_title
+        dt_cell.fill = fill_title
+        dt_cell.alignment = align_c
+        ws_d.row_dimensions[1].height = 28
+
+        write_emp_table_header(ws_d, 3)
+        d_emp_start = 4
+        r_cursor = d_emp_start
+        for idx, r in enumerate(rows, 1):
+            write_emp_row(ws_d, r_cursor, idx, r, zebra=(idx % 2 == 0))
+            r_cursor += 1
+        d_emp_end = r_cursor - 1
+        write_emp_sum_row(ws_d, r_cursor, f"Department Total — {dept_name}", d_emp_start, d_emp_end, is_grand=True)
+
+        # Day-Wise Daily Wages / Production / OT Register (Days 1..num_days)
+        reg_title_row = r_cursor + 3
+        total_reg_cols = 4 + num_days  # Code, Name, Metric, Day1..DayN, Total
+        ws_d.cell(reg_title_row, 1, f"DAILY REGISTER (1–{num_days} {calendar.month_abbr[target_month].upper()}) — ATTENDANCE, PRODUCTION QTY & OT HOURS").font = font_sec
+        ws_d.row_dimensions[reg_title_row].height = 22
+
+        reg_hdr_row = reg_title_row + 1
+        ws_d.row_dimensions[reg_hdr_row].height = 24
+        for c_idx, lbl in enumerate(["Emp Code", "Employee Name", "Particulars"], 1):
+            c = ws_d.cell(reg_hdr_row, c_idx, lbl)
+            c.font = font_hdr
+            c.fill = fill_header
+            c.alignment = align_c
+            c.border = border_cell
+
+        for day_num in range(1, num_days + 1):
+            c_idx = 3 + day_num
+            wd = datetime.date(target_year, target_month, day_num).weekday()
+            c = ws_d.cell(reg_hdr_row, c_idx, day_num)
+            c.font = font_hdr
+            c.fill = fill_sun if wd == 6 else fill_header
+            c.alignment = align_c
+            c.border = border_cell
+
+        tot_col_idx = 4 + num_days
+        c_tot_h = ws_d.cell(reg_hdr_row, tot_col_idx, "Total")
+        c_tot_h.font = font_hdr
+        c_tot_h.fill = fill_header
+        c_tot_h.alignment = align_c
+        c_tot_h.border = border_cell
+
+        reg_cur = reg_hdr_row + 1
+        first_day_let = get_column_letter(4)
+        last_day_let = get_column_letter(3 + num_days)
+
+        for r in rows:
+            emp = r["employee"]
+            daily_rate = r["daily_wage_rate"]
+            # 3 rows per employee: Attendance/Wage, Production Qty, OT Hours
+            metrics = ["Attendance", "Daily Wage (₹)", "Production Qty", "OT Hours"]
+            start_m_row = reg_cur
+            for m_offset, m_label in enumerate(metrics):
+                m_row = start_m_row + m_offset
+                ws_d.row_dimensions[m_row].height = 18
+                ws_d.cell(m_row, 1, emp.employee_code if m_offset == 0 else "").alignment = align_c
+                ws_d.cell(m_row, 2, emp.name if m_offset == 0 else "").alignment = align_l
+                ws_d.cell(m_row, 3, m_label).alignment = align_l
+
+                for c_idx in range(1, 4):
+                    cell = ws_d.cell(m_row, c_idx)
+                    cell.font = font_bold if (m_offset == 0 and c_idx in (1, 2)) else font_data
+                    cell.border = border_cell
+
+                for day_num in range(1, num_days + 1):
+                    c_idx = 3 + day_num
+                    wd = datetime.date(target_year, target_month, day_num).weekday()
+                    att_obj = att_by_emp_day.get((emp.id, day_num))
+                    cell = ws_d.cell(m_row, c_idx)
+                    cell.font = font_data
+                    cell.border = border_cell
+                    if wd == 6:
+                        cell.fill = fill_sun
+
+                    if m_label == "Attendance":
+                        cell.alignment = align_c
+                        if att_obj:
+                            code = att_obj.leave_type or ATT_CODE_MAP.get(att_obj.status, "")
+                            cell.value = code
+                    elif m_label == "Daily Wage (₹)":
+                        cell.alignment = align_r
+                        cell.number_format = "#,##0"
+                        if att_obj and daily_rate > 0:
+                            if att_obj.status in ("Present", "Holiday") or att_obj.leave_type in ("CL", "EL"):
+                                cell.value = round(daily_rate, 2)
+                            elif att_obj.status == "Half Day":
+                                cell.value = round(daily_rate * 0.5, 2)
+                    elif m_label == "Production Qty":
+                        cell.alignment = align_r
+                        cell.number_format = "#,##0.##"
+                        q = prod_qty_by_emp_day.get((emp.id, day_num), 0)
+                        if q > 0:
+                            cell.value = q
+                    elif m_label == "OT Hours":
+                        cell.alignment = align_r
+                        cell.number_format = "#,##0.##"
+                        if att_obj and float(att_obj.overtime_hours or 0) > 0:
+                            cell.value = float(att_obj.overtime_hours)
+
+                tot_c = ws_d.cell(m_row, tot_col_idx)
+                tot_c.font = font_bold
+                tot_c.border = border_cell
+                tot_c.fill = fill_subtotal
+                if m_label == "Attendance":
+                    tot_c.value = r["worked_days"]
+                    tot_c.alignment = align_c
+                    tot_c.number_format = "#,##0.##"
+                else:
+                    tot_c.value = f"=SUM({first_day_let}{m_row}:{last_day_let}{m_row})"
+                    tot_c.alignment = align_r
+                    tot_c.number_format = "#,##0.00" if m_label == "Daily Wage (₹)" else "#,##0.##"
+
+            ws_d.merge_cells(start_row=start_m_row, start_column=1, end_row=start_m_row + 3, end_column=1)
+            ws_d.merge_cells(start_row=start_m_row, start_column=2, end_row=start_m_row + 3, end_column=2)
+            reg_cur += 4
+
+        for c_idx, width in ALL_COL_WIDTHS.items():
+            ws_d.column_dimensions[get_column_letter(c_idx)].width = width
+        for day_num in range(1, num_days + 1):
+            col_idx = 3 + day_num
+            if col_idx not in ALL_COL_WIDTHS or col_idx >= 4:
+                ws_d.column_dimensions[get_column_letter(col_idx)].width = max(
+                    ALL_COL_WIDTHS.get(col_idx, 9), 9
+                )
+        ws_d.column_dimensions[get_column_letter(tot_col_idx)].width = max(
+            ALL_COL_WIDTHS.get(tot_col_idx, 12), 12
+        )
+        ws_d.freeze_panes = "D4"
+
+    buffer = BytesIO()
+    wb.save(buffer)
+    buffer.seek(0)
+
+    filename = f"HRMS_Monthly_Data_{target_year}_{target_month:02d}.xlsx"
+    response = HttpResponse(
+        buffer.getvalue(),
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return response
